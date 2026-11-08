@@ -130,8 +130,17 @@ def _paint(canvas, ops):
             continue
 
 
-def register(name, now=None, title=""):
-    """Take a screen name, returning the handle that proves it is yours."""
+def register(name, now=None, title="", hold=False, handle=None):
+    """Take a screen name, returning the handle that proves it is yours.
+
+    `hold` marks a screen whose lease is a *process* rather than a push
+    loop: a macOS Shortcut's screen belongs to a run that is alive, and a
+    run thinking for a minute has not gone anywhere. Counting the TTL
+    against it would take the screen down under a live automation, so a
+    held screen waits for its owner to drop it deliberately (see
+    `daemon.shortcut_finish`). Everything else is pushed to constantly,
+    and the TTL costs it nothing.
+    """
     name = str(name).strip()[:24]
     if not name:
         raise ValueError("a screen needs a name")
@@ -143,11 +152,11 @@ def register(name, now=None, title=""):
         if held is not None and now - held["at"] < TTL:
             raise ValueError(f"a screen called {name!r} is already up; "
                              "pick another name")
-        handle = secrets.token_hex(8)
-        _LIVE[name] = {"handle": handle, "title": str(title)[:40],
-                       "ops": [], "at": now}
+        mine = str(handle) if handle else secrets.token_hex(8)
+        _LIVE[name] = {"handle": mine, "title": str(title)[:40],
+                       "ops": [], "at": now, "hold": bool(hold)}
     _publish(name)
-    return handle
+    return mine
 
 
 def frame(name, handle, ops, now=None, title=None):
@@ -178,11 +187,15 @@ def drop(name, handle=None):
 
 
 def sweep(now=None):
-    """Take down screens nobody has pushed to lately. Returns their names."""
+    """Take down screens nobody has pushed to lately. Returns their names.
+
+    A held screen is skipped: its lease is the process that owns it, not
+    the clock, and that process drops it when it ends.
+    """
     now = time.time() if now is None else now
     with _LOCK:
         gone = [name for name, held in _LIVE.items()
-                if now - held["at"] >= TTL]
+                if now - held["at"] >= TTL and not held.get("hold")]
         for name in gone:
             _LIVE.pop(name, None)
     for name in gone:

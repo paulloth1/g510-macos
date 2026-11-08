@@ -30,6 +30,7 @@ import menu
 import notify
 import recorder
 import screens
+import shortcut
 import timers
 import triggers
 
@@ -176,8 +177,17 @@ class Daemon:
         self.watchers_lock = threading.Lock()
         self.server = ipc.Server(self.handle_request)
         # What a binding can ask for that the agent itself has to do: a
-        # timer starts here because only this process holds the countdown.
-        self.hooks = {"timer": self.fire_timer}
+        # timer starts here because only this process holds the countdown,
+        # and a shortcut because only this process can borrow the panel,
+        # give it back, and notice when the run is over.
+        self.hooks = {"timer": self.fire_timer,
+                      "shortcut": self.run_shortcut}
+        # The macOS Shortcuts running right now: the screen each run owns
+        # -> its name, its process, and where the display was before it.
+        # Runtime state on purpose - a run is something happening, not a
+        # setting, so the config file never learns about it.
+        self.shortcut_runs = {}
+        self.shortcut_lock = threading.Lock()
         # The menu on the panel. Its host reads the config straight off
         # `self`, so what the menu draws is what the agent is running.
         self.menu = menu.Menu(MenuHost(self))
@@ -424,7 +434,7 @@ class Daemon:
             log(f"screen {name!r} went away - its program stopped pushing")
             self.leave_screen(name)
 
-    def leave_screen(self, name):
+    def leave_screen(self, name, target=None):
         """The panel is showing a screen that has just gone away.
 
         An outside program's screen is only there while the program is
@@ -432,13 +442,25 @@ class Daemon:
         display moves on rather than sitting on a fallback the user did
         not ask for, and the config is corrected too - otherwise the
         next reload would put it straight back.
+
+        `target` is where to go when the caller already knows: a
+        shortcut's run finishing wants the screen the display was on
+        *before* it started, not whatever the cycle happens to list
+        first. A target that is not there (it went away too, it was
+        never a screen, it is this one) falls back to the cycle, then
+        `status`, which is the answer for a caller with no better idea.
         """
         lcd = self.config.get("lcd") or {}
         if lcd.get("screen") != name:
             return
         cycle = [n for n in lcd.get("cycle") or [] if n in screens.SCREENS
                  and n != name]
-        target = cycle[0] if cycle else "status"
+        # The reserved slot a one-shot draw uses (`appdraw`) is a screen
+        # the display can sit on without being in the cycle, so it counts
+        # as somewhere to go back to.
+        usable = target in screens.SCREENS or target in screens.SCREENS_INTERNAL
+        if target is None or target == name or not usable:
+            target = cycle[0] if cycle else "status"
 
         def apply(settings):
             entry = settings.setdefault("lcd", {})
@@ -503,6 +525,12 @@ class Daemon:
             # The freeze lives here, not in the config file, so this is the
             # only place that can answer for it.
             return self.autoscreen_command(payload)
+        if command == "shortcut":
+            # Running one is the agent's job rather than the keyboard's:
+            # nothing is written to the panel unless the shortcut draws,
+            # and that decision - along with putting the display back
+            # afterwards - belongs to this process either way.
+            return self.shortcut_command(payload)
         if command == "reload":
             # Re-read the config, which needs the agent and not the
             # keyboard: everything reload_config writes is guarded by the
@@ -621,6 +649,279 @@ class Daemon:
                 "seconds": float(item.get("seconds") or 0),
                 "until": float(item.get("until") or 0)}
 
+    # -- macOS Shortcuts (P9) ---------------------------------------------
+
+    def run_shortcut(self, binding):
+        """A `shortcut` binding on a G-key, a soft key or the game switch."""
+        name = binding.get("name")
+        if not str(name or "").strip():
+            log("a 'shortcut' binding needs a 'name' field")
+            return
+        reply = self.shortcut_start(name)
+        if not reply.get("ok"):
+            log(f"shortcut {name!r} failed: {reply.get('error')}")
+
+    def shortcut_command(self, payload):
+        """What `g510 shortcut ...` and `POST /v1/shortcut` ask for.
+
+        `list` answers from the agent rather than the config because a
+        run is runtime state: only this process holds the processes, and
+        only it knows which screen belongs to which run.
+        """
+        action = str(payload.get("action") or "list")
+        if action == "list":
+            return {"ok": True, "running": self.shortcut_state(),
+                    "available": shortcut.available(), "bin": shortcut.BIN}
+        if action == "run":
+            return self.shortcut_start(payload.get("name"))
+        if action == "stop":
+            return self.shortcut_stop(payload.get("value"))
+        return {"ok": False, "error": f"unknown shortcut action {action!r}"}
+
+    def shortcut_state(self):
+        """What is running, in the order the runs started."""
+        with self.shortcut_lock:
+            entries = sorted(self.shortcut_runs.values(),
+                             key=lambda entry: entry["at"])
+        now = time.time()
+        return [{"name": entry["name"], "screen": entry["screen"],
+                 "handle": entry["handle"],
+                 "pid": getattr(entry.get("proc"), "pid", None),
+                 "shown": bool(entry["shown"]),
+                 "seconds": round(now - entry["at"], 1)}
+                for entry in entries]
+
+    def _free_screen(self, name):
+        """`sc-<slug>` for this run, moved aside if that name is up.
+
+        Two different shortcuts whose names slug alike ("My Automation!"
+        and "my automation") are rare, and "pick another name" is a
+        baffling answer to a key press - so the second one gets a
+        numbered screen instead of an error. `GET /v1/shortcut` says
+        which screen a run really got, which is why the number can be
+        left out of the documentation's main line.
+        """
+        base = shortcut.slug(name)
+        for extra in range(1, 10):
+            screen = base if extra == 1 else f"{base[:19]}-{extra}"[:24]
+            if screen not in extern.names():
+                return screen
+        raise ValueError("there are too many screens up to name this one")
+
+    def shortcut_start(self, name):
+        """Run one macOS Shortcut, giving it a screen for as long as it runs.
+
+        The screen is registered up front but the display is *not*
+        moved: most shortcuts finish in a moment and draw nothing, so a
+        key that starts one should leave the panel exactly as it was.
+        The switch happens on the run's first frame (`shortcut_frame`),
+        which is the shortcut saying it has something to show.
+        """
+        name = str(name or "").strip()
+        if not name:
+            return {"ok": False, "error": "a shortcut needs a name"}
+        if not shortcut.available():
+            return {"ok": False,
+                    "error": f"{shortcut.BIN} is not on this machine - "
+                             "Apple Shortcuts is macOS-only"}
+        with self.shortcut_lock:
+            for entry in self.shortcut_runs.values():
+                if entry["name"] == name:
+                    # Pressing the same key twice must not run it twice.
+                    return {"ok": True, "already": True, "name": name,
+                            "screen": entry["screen"],
+                            "handle": entry["handle"]}
+            try:
+                screen = self._free_screen(name)
+                # Held: the lease is this process, not a push loop. A
+                # shortcut may think for a minute between frames.
+                handle = extern.register(screen, title=name, hold=True,
+                                         handle=shortcut.HANDLE)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
+            entry = {"name": name, "screen": screen, "handle": handle,
+                     "shown": False, "at": time.time(), "proc": None,
+                     "prev_screen": (self.config.get("lcd") or {}).get("screen"),
+                     "prev_frozen": bool(getattr(self.autoscreen, "frozen",
+                                                  False))}
+            try:
+                proc = shortcut.start(name)
+            except OSError as exc:
+                extern.drop(screen, handle)
+                return {"ok": False,
+                        "error": f"could not start {name!r}: {exc}"}
+            entry["proc"] = proc
+            self.shortcut_runs[screen] = entry
+        # Watched outside the lock: a run that has already ended gets the
+        # same cleanup as one that lasts an hour.
+        shortcut.watch(proc, lambda code, out, err:
+                       self.shortcut_finish(screen, code, out, err))
+        self.publish("screen", {"name": screen, "up": True})
+        self.publish("shortcut", {"phase": "started", "name": name,
+                                  "screen": screen, "handle": handle,
+                                  "pid": proc.pid})
+        log(f"shortcut {name!r} running - draws at PUT /v1/screens/{screen} "
+            f"(handle {handle})")
+        return {"ok": True, "name": name, "screen": screen, "handle": handle,
+                "draw": f"PUT /v1/screens/{screen}", "pid": proc.pid}
+
+    def shortcut_frame(self, screen):
+        """A run has just drawn: the panel goes to it - once.
+
+        Only the first frame moves the display. Later frames are the
+        shortcut updating what it already owns, and if the user has since
+        pressed a soft key and walked off to another screen, a redraw
+        must not drag them back.
+        """
+        with self.shortcut_lock:
+            entry = self.shortcut_runs.get(screen)
+            if entry is None or entry["shown"]:
+                return False
+            entry["shown"] = True
+            name = entry["name"]
+        self.show_screen(screen)
+        # The rules would have the panel back within a second - an app
+        # came forward, the machine idled - so the run holds it instead,
+        # and `shortcut_restore` puts the freeze back where it found it.
+        self.autoscreen.freeze(True)
+        log(f"shortcut {name!r} is drawing - LCD -> {screen}")
+        return True
+
+    def shortcut_gone(self, screen):
+        """Somebody took a running shortcut's screen down from under it.
+
+        The run is still going, so this is not the end of it - but the
+        panel may be sitting on a screen that no longer exists, and the
+        freeze the run took has to go back, or the display would stay
+        frozen on whatever `leave_screen` picked for the rest of the
+        run's life. Returns whether this was a run's screen at all.
+        """
+        with self.shortcut_lock:
+            entry = self.shortcut_runs.get(screen)
+        if entry is None:
+            return False
+        self.shortcut_restore(entry)
+        return True
+
+    def shortcut_finish(self, screen, code, out, err):
+        """A run is over: its screen goes and the display is put back."""
+        with self.shortcut_lock:
+            entry = self.shortcut_runs.pop(screen, None)
+        if entry is None:
+            # Stopped twice, or the agent is going away - the display was
+            # somebody else's to settle then, or already settled.
+            return
+        self.shortcut_restore(entry)
+        if extern.drop(screen, entry["handle"]):
+            self.publish("screen", {"name": screen, "up": False})
+        failed = code != 0 and not entry.get("stopped")
+        detail = shortcut.reason(out, err, code)
+        event = {"phase": "failed" if failed else "stopped",
+                 "name": entry["name"], "screen": screen, "code": code}
+        if failed:
+            event["error"] = detail
+            # A key press that starts something which cannot find its
+            # automation must say so somewhere the user is looking. An
+            # alert borrows the panel for a few seconds and gives it back,
+            # and there is no screen to put back here: the run's own is
+            # already gone.
+            self.alerts.push("message",
+                             {"app": "Shortcut", "channel": "", "author": "",
+                              "text": f"{entry['name']}: {detail}",
+                              "title": "", "time": ""}, 6.0)
+            log(f"shortcut {entry['name']!r} failed: {detail}")
+        else:
+            log(f"shortcut {entry['name']!r} finished")
+        self.publish("shortcut", event)
+
+    def shortcut_restore(self, entry):
+        """The panel and the freeze, back the way the run found them."""
+        screen = entry["screen"]
+        lcd = self.config.get("lcd") or {}
+        if lcd.get("screen") == screen:
+            self.leave_screen(screen, entry.get("prev_screen"))
+        if entry.get("shown"):
+            entry["shown"] = False
+            self.autoscreen.freeze(bool(entry.get("prev_frozen")))
+
+    def shortcut_stop(self, value):
+        """End one run - by its name or its screen - or all of them.
+
+        Ending sends the signal; the cleanup is `shortcut_finish`, which
+        runs when the process is really gone. One path out, whether the
+        run was stopped, failed, or ended by itself.
+        """
+        wanted = str(value or "").strip()
+        if not wanted:
+            return {"ok": False,
+                    "error": "say which shortcut to stop, "
+                             "or: g510 shortcut stop all"}
+        with self.shortcut_lock:
+            entries = list(self.shortcut_runs.values())
+        if wanted.lower() == "all":
+            matches = entries
+        else:
+            matches = [entry for entry in entries
+                       if wanted.lower() in (entry["name"].lower(),
+                                             entry["screen"].lower())]
+        if not matches and wanted.lower() == "all":
+            return {"ok": True, "stopped": []}
+        if not matches:
+            return {"ok": False,
+                    "error": f"no shortcut {wanted!r} is running - "
+                             "see: g510 shortcut list"}
+        stopped = [entry["name"] for entry in matches]
+        for entry in matches:
+            # Marked before the signal: a run we end ourselves exits non-zero
+            # because of it, and "failed" would be a lie about an action the
+            # user just asked for.
+            entry["stopped"] = True
+            proc = entry.get("proc")
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass                    # already gone: finish handles it
+        log("stopping " + ", ".join(repr(name) for name in stopped))
+        return {"ok": True, "stopped": stopped}
+
+    def shortcut_stop_all(self):
+        """End every run without touching the display.
+
+        For shutdown: the agent is going away, so there is no display to
+        put back and no freeze to restore - the entries are taken first
+        so a watcher landing late finds nothing to do, and the panel is
+        already about to be cleared by `shutdown` itself.
+        """
+        with self.shortcut_lock:
+            entries = list(self.shortcut_runs.values())
+            self.shortcut_runs.clear()
+        for entry in entries:
+            proc = entry.get("proc")
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
+
+    def show_screen(self, name):
+        """Put the display on `name` - what `POST /v1/screens/<n>/show` does.
+
+        One place for the switch, so the API and a shortcut's first frame
+        agree on what "show" means: the config (or the next reload would
+        put it straight back), a redraw now, and the event subscribers
+        watch for.
+        """
+        name = str(name)
+
+        def apply(settings):
+            target = settings.setdefault("lcd", {})
+            target["screen"], target["enabled"] = name, True
+
+        self.mutate(apply)
+        self.last_lcd = 0.0
+        self.publish("screen", {"screen": name})
+
     def _message_data(self, event):
         """An alert from the chat reader, in the shape the screen draws."""
         if event.get("kind") == "unread":
@@ -696,23 +997,33 @@ class Daemon:
         keys = device.G510.decode_gkeys(data)
         if keys is None:
             return
+        # Every event names the family its button belongs to in `kind`:
+        # "gkey" (G1..G18), "modekey" (M1/M2/M3/MR and the GAME switch),
+        # "softkey" (the five keys around the display). A program watching
+        # then does not have to know that "L1" and "M1" are different
+        # shapes of thing - which is the whole point of a release event
+        # for the soft keys, which never sent one before: a program could
+        # see L1 go down but not when it came back up.
         for name in sorted(keys - self.pressed):
             if self.record_state == "await_key":
                 self.start_recording(name)
             else:
                 self.fire(name)
-            self.broadcast({"event": "press", "key": name, "raw": data.hex()})
+            self.broadcast({"event": "press", "key": name, "kind": "gkey",
+                            "raw": data.hex()})
         for name in sorted(self.pressed - keys):
-            self.broadcast({"event": "release", "key": name})
+            self.broadcast({"event": "release", "key": name, "kind": "gkey"})
         self.pressed = keys
 
         mode_keys = device.G510.decode_mode_keys(data)
         if mode_keys is not None:
             for name in sorted(mode_keys - self.mode_pressed):
                 self.fire_mode_key(name)
-                self.broadcast({"event": "press", "key": name})
+                self.broadcast({"event": "press", "key": name,
+                                "kind": "modekey"})
             for name in sorted(self.mode_pressed - mode_keys):
-                self.broadcast({"event": "release", "key": name})
+                self.broadcast({"event": "release", "key": name,
+                                "kind": "modekey"})
             for name in sorted(self.mode_pressed - mode_keys):
                 if name == "GAME":
                     self.fire_game_switch(False)
@@ -725,7 +1036,14 @@ class Daemon:
                 # waits for a possible second or third, so nothing runs on
                 # the way to a gesture. See note_gesture.
                 self.note_gesture(name)
-                self.broadcast({"event": "press", "key": name})
+                self.broadcast({"event": "press", "key": name,
+                                "kind": "softkey"})
+            for name in sorted(self.lcd_pressed - lcd_keys):
+                # The release is only news to a watcher: whether a press
+                # did anything was settled by note_gesture/refresh_gestures
+                # back when the press landed.
+                self.broadcast({"event": "release", "key": name,
+                                "kind": "softkey"})
             self.lcd_pressed = lcd_keys
 
     def note_gesture(self, name, now=None):
@@ -2152,6 +2470,13 @@ class Daemon:
                 public.stop()           # and lets go of the API port
             except Exception:
                 pass
+        # A run is a process this agent started, and its screen goes with
+        # the agent (just below) - so the process goes too, rather than
+        # an automation carrying on for a panel nobody is drawing.
+        try:
+            self.shortcut_stop_all()
+        except Exception:
+            pass
         # Outside screens belong to a program that was talking to *this*
         # agent, so they go with it - leaving them in `screens.SCREENS`
         # would put dead names in the cycle for whoever starts next.

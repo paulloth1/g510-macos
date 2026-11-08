@@ -62,11 +62,11 @@ LIST_CONDITIONS = ("app", "not_app", "running", "not_running")
 INDICATORS = ("off", "printing", "claude", "recording")
 
 # What a G-key's `type` can be, and the field each one stores its value in.
-BINDING_TYPES = ("none", "app", "keys", "shell", "text", "timer")
+BINDING_TYPES = ("none", "app", "keys", "shell", "text", "timer", "shortcut")
 VALUE_FIELDS = {"app": "name", "keys": "keys", "shell": "command",
-                "text": "text", "timer": "seconds"}
+                "text": "text", "timer": "seconds", "shortcut": "name"}
 VALUE_LABELS = {"app": "App", "keys": "Keys", "shell": "Command",
-                "text": "Text", "timer": "Length"}
+                "text": "Text", "timer": "Length", "shortcut": "Shortcut"}
 VALUE_PARSE = {"keys": "chord", "timer": "duration"}
 
 # What an optional field gets when you ask for it from the menu.

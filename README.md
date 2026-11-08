@@ -42,7 +42,10 @@ follow the Linux `hid-lg-g15` driver and `libg15`.
   over plain HTTP: read every setting, change any of them, send the
   keyboard a command, subscribe to what it is doing as it happens, and
   put screens of your own on the LCD for as long as your program is
-  running. `curl http://127.0.0.1:7420/v1` says what there is
+  running. `curl http://127.0.0.1:7420/v1` says what there is, and
+  `docs/API.md` is the full reference: every route, every event (each
+  button press and release included, saying which family it is in), and
+  the recipes for driving it from a script or an Apple Shortcut
 - The same backlight dipping to the beat of whatever is playing, and
   climbing back over a third of a second - off until `g510 beat on`, since
   it listens to the Mac's audio to do it. How hard it takes to be counted
@@ -553,6 +556,34 @@ The alarm does not switch screens. It borrows the panel for `show_seconds`
 while autoscreen goes on choosing underneath, so what you were looking at
 simply comes back when it is over. The ring is not tied to the panel either:
 if the display is off, or MR is recording into it, the sound still rings.
+
+## Apple Shortcuts
+
+A macOS Shortcut can hold the panel for exactly as long as it runs. Three ways
+to start one:
+
+    g510 bind G1 shortcut "My Automation!"     from a key
+    g510 shortcut run "My Automation!"         from the shell
+    curl -s -X POST http://127.0.0.1:7420/v1/shortcut \
+         -d '{"action": "run", "name": "My Automation!"}'
+
+A run gets a screen of its own - `sc-` plus the shortcut's name, so
+`My Automation!` is `sc-my-automation` - with the constant handle `shortcut`.
+Nothing happens to the panel until the shortcut draws: its first
+`PUT /v1/screens/sc-my-automation` moves the display there and freezes the
+autoscreen rules, later frames only redraw, and when the run ends the screen
+goes, the display returns to where it found it, and the freeze is restored.
+Most shortcuts finish in a moment and draw nothing, so a key that starts one
+leaves the panel alone.
+
+    g510 shortcut                 what is running, and each one's screen
+    g510 shortcut stop <name|all> end a run: its screen goes, the display
+                                  goes back to where it was
+
+A run whose automation cannot be found says so out loud: a banner on the
+panel for six seconds, a `shortcut` event with `phase: "failed"`, and its
+screen taken down. The full recipes - drawing from inside the Shortcuts app,
+and driving g510 from one - are in `docs/API.md`.
 
 ## Chat messages and banners
 

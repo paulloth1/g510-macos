@@ -340,6 +340,25 @@ class DispatchTests(unittest.TestCase):
             actions.dispatch({"type": "teleport"})
         self.assertIn("teleport", str(caught.exception))
 
+    def test_a_hook_type_is_handed_to_the_agent(self):
+        # The shared daemon.py passes hooks= to every dispatch - that is
+        # what a `timer` or `shortcut` binding runs through. This
+        # signature used to miss the parameter, so each such binding
+        # raised TypeError and the call site logged it as "binding
+        # failed": a silent, wrong answer for a key press.
+        started = []
+        binding = {"type": "shortcut", "name": "Build"}
+        actions.dispatch(binding, hooks={"shortcut": started.append})
+        self.assertEqual(started, [binding])
+
+    def test_a_hook_type_with_no_hooks_is_refused_rather_than_crashing(self):
+        for hooks in (None, {}):
+            with self.subTest(hooks=hooks):
+                with self.assertRaises(ActionError) as caught:
+                    actions.dispatch({"type": "shortcut", "name": "Build"},
+                                     hooks=hooks)
+                self.assertIn("shortcut", str(caught.exception))
+
     def test_every_type_needs_its_own_field(self):
         for binding, field in (({"type": "keys"}, "keys"),
                                ({"type": "text"}, "text"),
@@ -458,6 +477,12 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(describe({"type": "macro", "name": "G1-m1"}),
                          "macro G1-m1")
 
+    def test_shortcut_binding(self):
+        # macOS' Shortcuts app, which is not on this platform - but the
+        # config file is shared by hand, so the row has to render.
+        self.assertEqual(describe({"type": "shortcut", "name": "Build"}),
+                         "shortcut Build")
+
     def test_nothing_bound(self):
         self.assertEqual(describe(None), "-")
         self.assertEqual(describe({}), "-")
@@ -466,6 +491,7 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(describe({"type": "keys"}), "?")
         self.assertEqual(describe({"type": "app"}), "open ?")
         self.assertEqual(describe({"type": "macro"}), "macro ?")
+        self.assertEqual(describe({"type": "shortcut"}), "shortcut ?")
         self.assertEqual(describe({"type": "text"}), 'type ""')
         self.assertEqual(describe({"type": "shell"}), "$ ")
 
@@ -478,7 +504,8 @@ class DescribeTests(unittest.TestCase):
         self.assertTrue(result)
 
     def test_every_well_formed_type_survives_a_missing_field(self):
-        for kind in ("keys", "text", "shell", "app", "macro", "nonsense"):
+        for kind in ("keys", "text", "shell", "app", "macro", "shortcut",
+                     "nonsense"):
             with self.subTest(kind=kind):
                 result = describe({"type": kind})
                 self.assertIsInstance(result, str)

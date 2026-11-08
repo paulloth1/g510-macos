@@ -90,6 +90,11 @@ USAGE = """g510 - control a Logitech G510 keyboard on macOS
   g510 timer set <key> <val>   show_seconds ack_seconds sound
   g510 timer on|off            let keys start timers at all
 
+  g510 shortcut                the Shortcuts running now, and their screens
+  g510 shortcut run <name>     run one; it owns the panel while it draws
+  g510 shortcut stop <name|all>  end a run: its screen goes, the display
+                               goes back to where it was
+
   g510 discord                 read the channel the chat app has open
   g510 discord on|off          show new messages on the display, or not
   g510 discord apps            which apps are looked for
@@ -113,7 +118,7 @@ USAGE = """g510 - control a Logitech G510 keyboard on macOS
   g510 printer [host|off]       3D printer the display reads from
   g510 claude [rows...]         which usage windows the Claude screen shows
   g510 bindings                 list G-key bindings for the active bank
-  g510 bind G1 app Safari       bind a key: app | keys | shell | text | timer
+  g510 bind G1 app Safari       bind a key: app | keys | shell | text | timer | shortcut
   g510 record G5 [name]         record a keystroke macro onto a G-key
   g510 macros [delete <name>]   list or remove recorded macros
   g510 profile "App" G1 ...     per-app binding overrides
@@ -306,7 +311,8 @@ def cmd_bindings(_args):
 def cmd_bind(args):
     if len(args) < 2:
         sys.exit('Usage: g510 bind G1 app Safari | keys cmd+c | '
-                 'shell "say hi" | text "hello" | timer 10m | none')
+                 'shell "say hi" | text "hello" | timer 10m | '
+                 'shortcut "My Automation" | none')
     key = args[0].upper()
     if not (key.startswith("G") and key[1:].isdigit()
             and 1 <= int(key[1:]) <= device.GKEY_COUNT):
@@ -324,10 +330,10 @@ def cmd_bind(args):
         sys.exit(f"Give something to bind, e.g. g510 bind {key} app Safari")
     shapes = {"app": ("name", value), "keys": ("keys", value),
               "shell": ("command", value), "text": ("text", value),
-              "timer": ("seconds", value)}
+              "timer": ("seconds", value), "shortcut": ("name", value)}
     if kind not in shapes:
         sys.exit(f"Unknown type {kind!r}. "
-                 "Use: app, keys, shell, text, timer, none")
+                 "Use: app, keys, shell, text, timer, shortcut, none")
     if kind == "keys":
         try:
             actions.parse_chord(value)
@@ -1445,6 +1451,63 @@ def cmd_timer(args):
     sys.exit(f"Unknown timer command {args[0]!r}. Try: g510 --help")
 
 
+def cmd_shortcut(args):
+    """Run a macOS Shortcut, or say which ones are running.
+
+    What is running lives in the agent rather than the config file, the
+    way countdowns do: only it holds the processes, and only it knows
+    which screen each run was given - which is why every form of this
+    asks the agent instead of working it out here.
+    """
+    head = args[0].lower() if args else "list"
+    rest = args[1:]
+    if head in ("list", "status", "show"):
+        reply = _ask_agent({"cmd": "shortcut", "action": "list"})
+        if not reply.get("available"):
+            print(f"  none      {reply.get('bin')} is not on this machine - "
+                  "Apple Shortcuts is macOS-only")
+            return
+        running = reply.get("running") or []
+        if not running:
+            print("  no shortcuts running")
+            return
+        for item in running:
+            print(f"  {item['name']}  screen {item['screen']}  "
+                  f"handle {item['handle']}  {item['seconds']}s"
+                  + ("  on the panel" if item.get("shown") else ""))
+        print("  draw at:  PUT /v1/screens/<screen> "
+              '{"handle": "shortcut", "ops": [...]}')
+        return
+    if head == "run":
+        if not rest:
+            sys.exit('Usage: g510 shortcut run "Name From The Shortcuts App"'
+                     "\n  g510 shortcut list says which are running, and "
+                     "which screen each got")
+        reply = _ask_agent({"cmd": "shortcut", "action": "run",
+                            "name": " ".join(rest)})
+        doing = "already running" if reply.get("already") else "running"
+        print(f"{reply.get('name')} {doing} - screen {reply.get('screen')}, "
+              f"handle {reply.get('handle')}")
+        print("  the panel moves to it on its first frame; "
+              "g510 shortcut stop puts the display back")
+        return
+    if head == "stop":
+        if not rest:
+            sys.exit("Usage: g510 shortcut stop <name|all>")
+        value = "all" if [part.lower() for part in rest] == ["all"] \
+            else " ".join(rest)
+        reply = _ask_agent({"cmd": "shortcut", "action": "stop",
+                            "value": value})
+        stopped = reply.get("stopped") or []
+        if stopped:
+            for name in stopped:
+                print(f"stopping {name}")
+        else:
+            print("nothing was running")
+        return
+    sys.exit("Usage: g510 shortcut [list | run <name> | stop <name|all>]")
+
+
 def _discord_read(block, count=3):
     """One read of the channel the chat app has open, printed."""
     import notify
@@ -2127,6 +2190,7 @@ COMMANDS = {
     "autoscreen": cmd_autoscreen, "auto": cmd_autoscreen,
     "trigger": cmd_trigger, "triggers": cmd_trigger,
     "timer": cmd_timer, "timers": cmd_timer,
+    "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut,
     "discord": cmd_discord, "chat": cmd_discord, "notifications": cmd_discord,
     "menu": cmd_menu, "note": cmd_note,
 }

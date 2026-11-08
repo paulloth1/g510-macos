@@ -21,7 +21,8 @@ import recorder
 import screens
 from widgets import CARD_WIDTH, make_table, place, text
 
-BINDING_TYPES = ["app", "keys", "shell", "text", "macro", "timer", "none"]
+BINDING_TYPES = ["app", "keys", "shell", "text", "macro", "timer",
+                 "shortcut", "none"]
 TYPE_HINTS = {
     "app": "Application name, e.g. Safari",
     "keys": "Key chord, e.g. cmd+shift+4",
@@ -29,6 +30,7 @@ TYPE_HINTS = {
     "text": "Text to type",
     "macro": "Name of a recorded macro",
     "timer": "Preset name or length of time, e.g. pomodoro or 10m",
+    "shortcut": "Name of a Shortcut, e.g. My Automation",
     "none": "Nothing - clears the binding",
 }
 
@@ -295,7 +297,8 @@ def save_binding(win, kind, value, app=None):
                 settings["app_profiles"].pop(app, None)
         else:
             field = {"app": "name", "keys": "keys", "shell": "command",
-                     "text": "text", "macro": "name", "timer": "seconds"}[kind]
+                     "text": "text", "macro": "name", "timer": "seconds",
+                     "shortcut": "name"}[kind]
             target[key] = {"type": kind, field: value}
 
     win.mutate(apply)

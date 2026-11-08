@@ -168,6 +168,13 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(describe({"type": "macro", "name": "G1-m1"}),
                          "macro G1-m1")
 
+    def test_shortcut_binding(self):
+        # The name the Shortcuts app knows it by - the field the CLI,
+        # the menu and the Settings tab all write for this type.
+        self.assertEqual(
+            describe({"type": "shortcut", "name": "My Automation"}),
+            "shortcut My Automation")
+
     def test_nothing_bound(self):
         self.assertEqual(describe(None), "-")
         self.assertEqual(describe({}), "-")
@@ -176,6 +183,7 @@ class DescribeTests(unittest.TestCase):
         self.assertEqual(describe({"type": "keys"}), "?")
         self.assertEqual(describe({"type": "app"}), "open ?")
         self.assertEqual(describe({"type": "macro"}), "macro ?")
+        self.assertEqual(describe({"type": "shortcut"}), "shortcut ?")
         self.assertEqual(describe({"type": "text"}), 'type ""')
         self.assertEqual(describe({"type": "shell"}), "$ ")
 
@@ -188,7 +196,8 @@ class DescribeTests(unittest.TestCase):
         self.assertTrue(result)
 
     def test_every_well_formed_type_survives_a_missing_field(self):
-        for kind in ("keys", "text", "shell", "app", "macro", "nonsense"):
+        for kind in ("keys", "text", "shell", "app", "macro", "shortcut",
+                     "nonsense"):
             with self.subTest(kind=kind):
                 result = describe({"type": kind})
                 self.assertIsInstance(result, str)

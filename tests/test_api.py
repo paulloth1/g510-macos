@@ -17,6 +17,7 @@ goes near it.
 """
 import json
 import os
+import queue
 import socket
 import tempfile
 import threading
@@ -29,6 +30,7 @@ from unittest import mock
 import api
 import config
 import daemon
+import device
 import extern
 import screens
 
@@ -668,6 +670,99 @@ class Watching(ApiCase):
         self.assertEqual(sock.read()["event"], "hello")
         self.agent.broadcast({"event": "press", "key": "G1"})
         self.assertEqual(sock.read()["data"]["key"], "G1")
+
+
+class SpecialButtons(ApiCase):
+    """The buttons a normal keyboard does not have: L1..L5, M1..MR, GAME.
+
+    A program capturing them needs two things this checks: every family
+    reports press *and* release (the soft keys never sent a release at
+    all, so a watcher could see L1 go down and not when it came back),
+    and each event says which family it is in, so "L1" and "M1" do not
+    arrive looking like the same shape of thing.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.subscriber_hub = self.api.hub.subscribe()
+        self.addCleanup(self.api.hub.unsubscribe, self.subscriber_hub)
+        self.seen = []
+        # The default bindings launch apps (G1 is Safari) and type keys.
+        # This class is about what a watcher sees on the wire, not about
+        # running whatever the factory config has on G1.
+        self.agent.config["bindings"] = {}
+
+    def stream(self):
+        """Every event on the key channel so far, drained into a growing
+        buffer - the raw reports too, which ride the same stream as the
+        presses. Growing on purpose, so a test may look twice without
+        losing the first look."""
+        while True:
+            try:
+                event = json.loads(self.subscriber_hub["queue"].get_nowait())
+            except queue.Empty:
+                return list(self.seen)
+            if event.get("event") == "key":
+                self.seen.append(event["data"])
+
+    def keys(self, *only):
+        """Just the press/release events, or everything if none named."""
+        found = [event for event in self.stream()
+                 if not only or event.get("event") in only]
+        return found
+
+    @staticmethod
+    def report(bits=0, lcd=0):
+        """A macro-key report: the 24-bit G/mode field, then the display
+        key byte - the shape `tests.test_device.macro_report` builds."""
+        return bytes([device.INPUT_MACRO_KEYS, bits & 0xFF, (bits >> 8) & 0xFF,
+                      (bits >> 16) & 0xFF, lcd])
+
+    def test_a_soft_key_says_when_it_goes_down_and_comes_up(self):
+        l1 = device.LCD_KEY_BITS["L1"]
+        self.agent.handle_report(self.report(lcd=l1))
+        self.agent.handle_report(self.report())
+        self.assertEqual([(event["event"], event["key"], event["kind"])
+                          for event in self.keys("press", "release")],
+                         [("press", "L1", "softkey"),
+                          ("release", "L1", "softkey")])
+
+    def test_a_g_key_says_which_family_it_is_in(self):
+        self.agent.handle_report(self.report(bits=1 << 0))
+        self.agent.handle_report(self.report())
+        # The raw report is broadcast alongside the press - it is what a
+        # program mapping an unknown report id reads - and not with the
+        # release, which has no report of its own to show.
+        self.assertEqual(self.stream()[0]["event"], "raw")
+        press, release = self.keys("press", "release")
+        self.assertEqual((press["event"], press["key"], press["kind"]),
+                         ("press", "G1", "gkey"))
+        self.assertIn("raw", press)          # how a new report is mapped
+        self.assertEqual((release["event"], release["key"], release["kind"]),
+                         ("release", "G1", "gkey"))
+        self.assertNotIn("raw", release)
+
+    def test_the_mode_keys_and_the_game_switch_are_named_too(self):
+        # Bank switching and the recorder are the agent's business, not
+        # the event stream's - this test is about what a watcher sees.
+        with mock.patch.object(self.agent, "fire_mode_key"):
+            for name in ("M1", "GAME"):
+                self.agent.handle_report(
+                    self.report(bits=device.MODE_KEY_BITS[name]))
+                self.agent.handle_report(self.report())
+        self.assertEqual([(event["event"], event["key"], event["kind"])
+                          for event in self.keys("press", "release")],
+                         [("press", "M1", "modekey"),
+                          ("release", "M1", "modekey"),
+                          ("press", "GAME", "modekey"),
+                          ("release", "GAME", "modekey")])
+
+    def test_what_the_user_types_is_not_reported_as_buttons(self):
+        # The boot keyboard report is the user's typing: it is neither
+        # raw (which exists to map unknown buttons) nor a key event.
+        self.agent.handle_report(bytes([0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                        0x00, 0x00]))
+        self.assertEqual(self.keys(), [])
 
 
 class TheAgentsHalf(ApiCase):

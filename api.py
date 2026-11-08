@@ -82,7 +82,34 @@ INDEX = {
                                              "without drawing",
         "POST /v1/screens/<name>/show": "put the display on that screen",
         "DELETE /v1/screens/<name>": "{\"handle\": ...} take it down",
+        "GET /v1/shortcut": "the macOS Shortcuts running now, and the "
+                            "screen each one owns",
+        "POST /v1/shortcut": "{\"action\": \"run\", \"name\": ...} start one; "
+                             "{\"action\": \"stop\", ...} end one",
         "GET /v1/events": "Server-Sent Events: everything, as it happens",
+    },
+    "shortcuts": {
+        "what": "a macOS Shortcut gets a screen of its own for as long as "
+                "it runs, and it is taken down when the run ends",
+        "screen": "running \"My Automation!\" gives it sc-my-automation "
+                  "- sc- plus its name, lowercased, non-letters to -, "
+                  "cut to 24 characters",
+        "handle": "shortcut - the same string for every run, sent with "
+                  "each frame",
+        "draw": "PUT /v1/screens/<screen> with {\"handle\": \"shortcut\", "
+                "\"ops\": [...]}; the first frame takes the panel, and "
+                "the display and the freeze go back when the run ends",
+        "start": "g510 bind G1 shortcut \"My Automation!\" | "
+                 "g510 shortcut run | POST /v1/shortcut",
+        "more": "docs/API.md - the routes, the events, and the recipes",
+    },
+    "events": {
+        "key": "GET /v1/events wraps every press, release and raw report "
+               "in one \"key\" event; the payload carries event (press | "
+               "release | raw), key, and kind - gkey (G1..G18), softkey "
+               "(L1..L5 around the display), modekey (M1/M2/M3/MR/GAME)",
+        "others": ["screen", "app", "timer", "config", "draw", "beat",
+                   "shortcut"],
     },
     "drawing": {
         "ops": ["text", "centered", "rect", "bar"],
@@ -299,15 +326,7 @@ class Api:
         if name not in screens.SCREENS:
             raise ValueError(f"no screen called {name!r} - try "
                              f"{', '.join(screens.SCREENS)}")
-        daemon = self.daemon
-
-        def apply(settings):
-            target = settings.setdefault("lcd", {})
-            target["screen"], target["enabled"] = name, True
-
-        daemon.mutate(apply)
-        daemon.last_lcd = 0.0
-        self.hub.publish("screen", {"screen": name})
+        self.daemon.show_screen(name)
         return {"ok": True, "screen": name}
 
     def draw(self, ops, screen=None):
@@ -460,6 +479,24 @@ class Api:
                 if head == "screens":
                     return self.screens(verb, rest[1:], parsed)
 
+                if head == "shortcut":
+                    if verb == "GET":
+                        code, payload = self.run({"cmd": "shortcut",
+                                                  "action": "list"})
+                        return self.reply(code, payload)
+                    if verb == "POST":
+                        payload = self.body()
+                        code, reply = self.run(
+                            {"cmd": "shortcut",
+                             "action": str(payload.get("action") or "run"),
+                             "name": payload.get("name"),
+                             # stop takes either word: a client that just
+                             # ran one naturally sends "name" again.
+                             "value": payload.get("value")
+                             or payload.get("name")})
+                        return self.reply(code, reply)
+                    raise ValueError("shortcut takes GET or POST")
+
                 if head == "events" and verb == "GET":
                     return self.events()
 
@@ -508,6 +545,11 @@ class Api:
                         return self.reply(409, {"ok": False, "error":
                                                 "no such screen, or the "
                                                 "handle is not its owner's"})
+                    # A shortcut's first frame is the moment the panel is
+                    # supposed to move to it (the run says "I have
+                    # something"); later frames only redraw. For any other
+                    # screen this is a no-op.
+                    api.daemon.shortcut_frame(name)
                     return self.reply(200, {"ok": True})
                 if verb == "DELETE":
                     ok = extern.drop(name, str(self.body().get("handle") or "")
@@ -516,8 +558,12 @@ class Api:
                         api.hub.publish("screen", {"name": name, "up": False})
                         # The panel may be sitting on it. It is gone now,
                         # so the display moves on the way it would if the
-                        # program had taken the screen down itself.
-                        api.daemon.leave_screen(name)
+                        # program had taken the screen down itself - and if
+                        # it was a running shortcut's own screen, back
+                        # where the run found it rather than to a cycle
+                        # position the run never disturbed.
+                        if not api.daemon.shortcut_gone(name):
+                            api.daemon.leave_screen(name)
                     return self.reply(200 if ok else 404,
                                       {"ok": ok, "name": name})
                 if verb == "GET":

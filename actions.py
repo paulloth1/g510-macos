@@ -261,6 +261,10 @@ def describe(binding):
         what = (_as_text(binding.get("preset")) or
                 _as_text(binding.get("seconds")))
         return f"timer {_clip(what, 18) or '?'}"
+    if kind == "shortcut":
+        # The name the Shortcuts app knows it by - the field the CLI, the
+        # menu and the Settings tab all write for this type.
+        return f"shortcut {_clip(_as_text(binding.get('name')), 18) or '?'}"
     return str(kind)
 
 
