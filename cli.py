@@ -6,12 +6,18 @@ import sys
 import time
 
 import actions
+import alerts
+import api
+import autoscreen
+import beat
 import config
 import control
 import device
 import ipc
+import link
 import recorder
 import screens
+import timers
 
 LABEL = "com.g510.agent"
 PLIST_PATH = os.path.expanduser(f"~/Library/LaunchAgents/{LABEL}.plist")
@@ -47,21 +53,72 @@ USAGE = """g510 - control a Logitech G510 keyboard on macOS
   g510 info                     device, interfaces, current state
   g510 color [colour]           show or set the backlight (#rrggbb or a name)
   g510 brightness [0-100]       show or set backlight brightness
+  g510 beat [on|off] [amount N] [decay S] [sensitivity N]   pulse the backlight on the beat
+  g510 api [on|off] [port N]        the API other programs hook into
   g510 poweron <colour>         colour the keyboard powers on with
   g510 mkeys [m1 m2 m3 mr]      light M-key LEDs (no args clears them)
   g510 watch [--raw]            print G-key presses live
 
-  g510 lcd <screen>             draw a screen once: clock status gkeys app
+  g510 lcd <screen>             draw a screen once: clock status gkeys timers
   g510 lcd text "a" "b" "c"     draw up to 3 lines of text
   g510 lcd clear                blank the display
   g510 next                     step to the next screen in the cycle
+  g510 menu [open|close]        the settings menu on the panel
+  g510 menu key <name>          press a key in it: up down left right enter esc
+  g510 note [text|clear]        a sticky note on the panel (3x press of L5)
+
+  g510 autoscreen               what the rules see, and what they would pick
+  g510 autoscreen on|off        switch screens by activity, or stop doing it
+  g510 autoscreen freeze|unfreeze   hold the screen where it is, or let go
+  g510 autoscreen rules         the rules, in the order they are tried
+  g510 autoscreen add <name> <screen> key=value...   add a rule
+  g510 autoscreen del <name>    drop one; move <name> up|down reorders it
+  g510 autoscreen games [...]   which apps count as games (and nogames ...)
+  g510 autoscreen set <key> <value>   idle_seconds hold_seconds fallback
+
+  g510 trigger                 the causes you wrote yourself
+  g510 trigger on|off          watch for them, or stop watching
+  g510 trigger add <name> <screen> [seconds=N] key=value...   add one
+  g510 trigger del <name>      drop one
+  g510 trigger fire <name>     set one off now (a script can too)
+  g510 trigger set <key> <val> check_seconds sound
+
+  g510 timer                   what is counting down, and the presets
+  g510 timer start <10m|name>  start one (a preset name or a length of time)
+  g510 timer cancel <n|all>    stop one
+  g510 timer preset <name> <d> teach a name like "pomodoro" a length of time
+  g510 timer set <key> <val>   show_seconds ack_seconds sound
+  g510 timer on|off            let keys start timers at all
+
+  g510 shortcut                the Shortcuts running now, and their screens
+  g510 shortcut run <name>     run one; it owns the panel while it draws
+  g510 shortcut stop <name|all>  end a run: its screen goes, the display
+                               goes back to where it was
+
+  g510 discord                 read the channel the chat app has open
+  g510 discord on|off          show new messages on the display, or not
+  g510 discord apps            which apps are looked for
+  g510 discord set <key> <val> poll_seconds show_seconds sound apps
+                               banners banners_seconds
+  g510 discord channels        what the Discord client has (Vencord plugin)
+  g510 discord history [n]     the last n lines of the open channel
+  g510 discord older [n]       fetch n more lines of history
+  g510 discord open <name>     switch the client: a channel, a DM, or
+                               "friends" for the DM list itself
+  g510 discord say <text>      send it in the channel the client has open
+  g510 discord reply <#ref|last> <text>
+                               send it as a reply to one message; the
+                               #ref is what history prints beside it
+  g510 discord browse [on|off] give the panel's keys to the Discord
+                               screen: arrows pick channels and messages,
+                               enter answers, esc gives the keys back
 
   g510 bank [1|2|3]             show or switch the binding bank (M1/M2/M3)
   g510 switch [on|off <action>] what the joystick switch does
   g510 printer [host|off]       3D printer the display reads from
   g510 claude [rows...]         which usage windows the Claude screen shows
   g510 bindings                 list G-key bindings for the active bank
-  g510 bind G1 app Safari       bind a key: app | keys | shell | text | none
+  g510 bind G1 app Safari       bind a key: app | keys | shell | text | timer | shortcut
   g510 record G5 [name]         record a keystroke macro onto a G-key
   g510 macros [delete <name>]   list or remove recorded macros
   g510 profile "App" G1 ...     per-app binding overrides
@@ -190,6 +247,22 @@ def reload_agent():
         pass
 
 
+def agent_reply(command, **payload):
+    """Ask the running agent about state the config file does not hold.
+
+    The freeze and the sticky note live in the agent - they are things the
+    panel is doing, not settings - so `None` here means there is nobody to
+    ask, which is also what a not-running agent looks like.
+    """
+    try:
+        if not control.daemon_running():
+            return None
+        reply = ipc.request(dict(payload, cmd=command))
+        return reply if isinstance(reply, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
 def cmd_lcd(args):
     """Change what the LCD shows, and make the change stick.
 
@@ -238,7 +311,8 @@ def cmd_bindings(_args):
 def cmd_bind(args):
     if len(args) < 2:
         sys.exit('Usage: g510 bind G1 app Safari | keys cmd+c | '
-                 'shell "say hi" | text "hello" | none')
+                 'shell "say hi" | text "hello" | timer 10m | '
+                 'shortcut "My Automation" | none')
     key = args[0].upper()
     if not (key.startswith("G") and key[1:].isdigit()
             and 1 <= int(key[1:]) <= device.GKEY_COUNT):
@@ -255,19 +329,28 @@ def cmd_bind(args):
     if not value:
         sys.exit(f"Give something to bind, e.g. g510 bind {key} app Safari")
     shapes = {"app": ("name", value), "keys": ("keys", value),
-              "shell": ("command", value), "text": ("text", value)}
+              "shell": ("command", value), "text": ("text", value),
+              "timer": ("seconds", value), "shortcut": ("name", value)}
     if kind not in shapes:
-        sys.exit(f"Unknown type {kind!r}. Use: app, keys, shell, text, none")
+        sys.exit(f"Unknown type {kind!r}. "
+                 "Use: app, keys, shell, text, timer, shortcut, none")
     if kind == "keys":
         try:
             actions.parse_chord(value)
         except actions.ActionError as exc:
             sys.exit(str(exc))
+    if kind == "timer":
+        presets = settings.get("timers", {}).get("presets") or {}
+        try:
+            seconds = timers.resolve(value, presets)
+        except timers.DurationError as exc:
+            sys.exit(str(exc))
     field, content = shapes[kind]
     bindings[key] = {"type": kind, field: content}
     save_config(settings)
     reload_agent()
-    print(f"{key} -> {actions.describe(bindings[key])}")
+    print(f"{key} -> {actions.describe(bindings[key])}"
+          + (f"  ({timers.left(seconds)} long)" if kind == "timer" else ""))
 
 
 def cmd_brightness(args):
@@ -292,6 +375,86 @@ def cmd_brightness(args):
     reload_agent()
     print(f"brightness -> {value}%  "
           f"({config.format_color(config.effective_color(settings))})")
+
+
+def cmd_beat(args):
+    """Show or set the backlight's beat pulse.
+
+    Everything it changes lives in the `beat` block of the config, so the
+    agent picks it up through the same reload every other setting uses -
+    and the audio tap that block opens is opened by that reload. Nothing
+    here touches the keyboard, which the agent is holding anyway.
+    """
+    settings = config.load()
+    block = settings.setdefault("beat", {})
+    if args and args[0].lower() not in ("status", "show"):
+        _beat_apply(block, args)
+        save_config(settings)
+        reload_agent()
+    _beat_print(block)
+
+
+def _beat_apply(block, args):
+    """What `g510 beat ...` was asked for, in any order.
+
+    `beat on amount 40` and `beat amount 40 on` are the same command, so
+    the pairs are walked rather than matched - a subcommand list would
+    make the obvious thing to type an error.
+    """
+    index = 0
+    while index < len(args):
+        head = args[index].lower()
+        if head in ("on", "enable", "enabled"):
+            block["enabled"] = True
+            index += 1
+            continue
+        if head in ("off", "disable", "disabled"):
+            block["enabled"] = False
+            index += 1
+            continue
+        if index + 1 >= len(args):
+            sys.exit(f"beat {args[index]!r} needs a value")
+        raw = args[index + 1]
+        if head in ("amount", "dip", "level"):
+            try:
+                value = int(str(raw).rstrip("%"))
+            except ValueError:
+                sys.exit("Beat dip must be a number from 0 to 100, "
+                         f"not {raw!r}")
+            if not 0 <= value <= 100:
+                sys.exit("Beat dip must be between 0 and 100")
+            block["amount"] = value
+        elif head in ("decay", "back", "seconds"):
+            try:
+                value = float(raw)
+            except ValueError:
+                sys.exit("Beat climb-back must be a number of seconds, "
+                         f"not {raw!r}")
+            if not 0.05 <= value <= 5:
+                sys.exit("Beat climb-back must be between 0.05 and 5 seconds")
+            block["decay"] = value
+        elif head in ("sensitivity", "sens", "sense"):
+            try:
+                value = int(str(raw).rstrip("%"))
+            except ValueError:
+                sys.exit("Beat sensitivity must be a number from 0 to 100, "
+                         f"not {raw!r}")
+            if not 0 <= value <= 100:
+                sys.exit("Beat sensitivity must be between 0 and 100")
+            block["sensitivity"] = value
+        else:
+            sys.exit("Usage: g510 beat [on|off] [amount N] [decay S] "
+                     "[sensitivity N]")
+        index += 2
+
+
+def _beat_print(block):
+    """The whole setting on one line, clamped the way the agent clamps it."""
+    amount, decay = beat.pulse_settings(block)
+    sensitivity = beat.sensitivity_of(block)
+    state = "on" if block.get("enabled") else "off"
+    print(f"beat {state}, dip to {amount:g}%, back in {decay:g}s, "
+          f"sens {sensitivity:g}")
 
 
 def cmd_record(args):
@@ -571,8 +734,1079 @@ def cmd_next(_args):
     print(f"LCD -> {choice}")
 
 
-BIN_PATH = os.path.expanduser("~/.local/bin/g510")
+def cmd_menu(args):
+    """The settings menu on the panel, reached over the socket.
 
+    The panel has no arrow keys of its own, so the menu borrows the
+    keyboard's, which needs Input Monitoring. This is the same menu - opened
+    by holding the second display key down - driven from here, so it can be
+    walked without a gesture and without touching the config.
+    """
+    head = args[0].lower() if args else "show"
+    if head in ("key", "press", "k"):
+        if len(args) < 2:
+            sys.exit("Usage: g510 menu key "
+                     "<up|down|left|right|enter|esc|backspace|character>")
+        action, name = "key", args[1]
+    elif head in ("open", "on"):
+        action, name = "open", None
+    elif head in ("close", "off", "quit"):
+        action, name = "close", None
+    elif head == "show":
+        action, name = "show", None
+    else:
+        sys.exit(f"Unknown menu command {args[0]!r}. Try: g510 menu open")
+    payload = {"cmd": "menu", "action": action}
+    if name is not None:
+        payload["name"] = name
+    try:
+        reply = ipc.request(payload)
+    except OSError as exc:
+        sys.exit(f"The agent is not responding ({exc}). Try: g510 start")
+    if not reply.get("ok"):
+        sys.exit(reply.get("error", "agent refused"))
+    if not reply.get("open"):
+        print("  the menu is closed - g510 menu open")
+        return
+    view = reply.get("view") or {}
+    print(f"  {view.get('title') or 'Menu'}")
+    for line in view.get("main") or []:
+        print(f"  {line}")
+    if view.get("sub"):
+        print(f"  {view['sub']}")
+
+
+def cmd_note(args):
+    """Pin a note on the panel, or take it down.
+
+    The same note a triple press of L5 writes, for when the words are
+    easier to type at a shell than on a 160x43 display. The note lives in
+    the agent - it is what the panel is showing, not a setting - so every
+    one of these needs the agent to be running.
+    """
+    if not args:
+        reply = agent_reply("note")
+        if reply is None:
+            sys.exit("No agent running - the note lives in the agent. "
+                     "Try: g510 start")
+        if not reply.get("ok"):
+            sys.exit(reply.get("error", "agent refused"))
+        print(f"  {reply.get('note') or '(nothing pinned)'}")
+        if reply.get("typing"):
+            print("  (a note is being written on the panel - "
+                  "enter pins it, esc drops it)")
+        return
+    if args[0].lower() in ("clear", "off", "none", "-", "delete", "rm"):
+        reply = agent_reply("note", action="clear")
+        if reply is None:
+            sys.exit("No agent running - the note lives in the agent.")
+        print("note cleared")
+        return
+    reply = agent_reply("note", action="set", text=" ".join(args))
+    if reply is None:
+        sys.exit("No agent running - the note lives in the agent, so there "
+                 "would be nowhere to show it. Try: g510 start")
+    if not reply.get("ok"):
+        sys.exit(reply.get("error", "agent refused"))
+    print(f"note pinned: {reply.get('note')}")
+
+
+SETTING_KEYS = ("idle_seconds", "hold_seconds", "manual_seconds",
+                "check_seconds", "fallback")
+
+
+def _value(text):
+    """One CLI argument as JSON: a boolean, a number, a list, or text.
+
+    Commas separate a list, so `app=Safari,Terminal` is two patterns and
+    `idle=60` is a number - which is what makes `add` able to write a rule
+    without quoting anything.
+    """
+    text = text.strip()
+    if "," in text:
+        return [_value(part) for part in text.split(",") if part.strip()]
+    low = text.lower()
+    if low in ("true", "yes", "on"):
+        return True
+    if low in ("false", "no", "off"):
+        return False
+    try:
+        return int(text)
+    except ValueError:
+        return text
+
+
+def _seconds(value, key):
+    """A duration from the command line, or stop with the reason."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        sys.exit(f"{key} must be a number of seconds, not {value!r}")
+    if number < 0:
+        sys.exit(f"{key} cannot be negative")
+    return number
+
+
+def _condition_line(rule):
+    when = rule.get("when")
+    if not isinstance(when, dict) or not when:
+        return "always"
+    return "  ".join(f"{key}={_show_value(value)}" for key, value in when.items())
+
+
+def _show_value(value):
+    if isinstance(value, list):
+        return ",".join(str(item) for item in value)
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    return str(value)
+
+
+def _autoscreen_rules(block, heading=True):
+    rules = block.get("rules") or []
+    if heading:
+        print()
+    if not rules:
+        print("  no rules - nothing will ever switch")
+        return
+    for index, rule in enumerate(rules, 1):
+        if not isinstance(rule, dict):
+            continue
+        name = str(rule.get("name") or "?")
+        screen = str(rule.get("screen") or "?")
+        print(f"  {index:2}  {name:14} {screen:8} {_condition_line(rule)}")
+    if heading:
+        print("\n  rules are tried in order; the first whose conditions all "
+              "hold wins.")
+        print("  conditions: " + ", ".join(sorted(autoscreen.CONDITIONS)))
+        print("  e.g. g510 autoscreen add cinema media running=com.apple.TV*")
+
+
+def _autoscreen_status(settings, block):
+    """What the rules can see, and what they would do with it."""
+    signals, rule, wanted = autoscreen.preview(settings)
+    lcd = settings.get("lcd") or {}
+    showing = str(lcd.get("screen", "status"))
+    if not lcd.get("enabled", True):
+        showing += " (display off)"
+    print(f"  enabled    {'yes' if block.get('enabled', True) else 'no'}")
+    state = agent_reply("autoscreen")
+    if state is None:
+        print("  frozen     ? - the agent is not running")
+    elif state.get("frozen"):
+        print("  frozen     yes - holding the screen: "
+              "g510 autoscreen unfreeze")
+    else:
+        print("  frozen     no")
+    print(f"  showing    {showing}")
+    picked = wanted or "nothing - leave the screen alone"
+    if rule:
+        picked += f"  (rule: {autoscreen.describe(rule)})"
+    print(f"  rules pick {picked}")
+    app = signals.get("app") or "?"
+    bundle = signals.get("bundle")
+    if bundle:
+        app += f" ({bundle})"
+    print(f"  frontmost  {app}")
+    if signals.get("game"):
+        print(f"  game       yes ({signals.get('game_reason')})")
+    else:
+        reason = signals.get("game_reason")
+        print(f"  game       no" + (f" ({reason})" if reason else ""))
+    print(f"  idle for   {signals.get('idle', 0.0):.0f}s")
+    track = signals.get("track")
+    if track and signals.get("playing"):
+        artist = track.get("artist") or ""
+        print(f"  playing    {track.get('title')}"
+              + (f" - {artist}" if artist else ""))
+    elif track:
+        print(f"  paused     {track.get('title')}")
+    else:
+        print("  playing    nothing")
+    print(f"  hold       {block.get('hold_seconds', 3)}s a rule must win "
+          "before it shows")
+    print(f"  hands off  {block.get('manual_seconds', 600)}s after you pick "
+          "a screen yourself")
+    if block.get("fallback"):
+        print(f"  fallback   {block['fallback']}")
+    _autoscreen_rules(block)
+
+
+def _autoscreen_add(settings, block, args):
+    if len(args) < 2:
+        sys.exit("Usage: g510 autoscreen add <name> <screen> [key=value ...]\n"
+                 "  e.g. g510 autoscreen add cinema media running=com.apple.TV*\n"
+                 "       g510 autoscreen add afk clock idle=true playing=false")
+    name, screen = args[0], args[1]
+    if not autoscreen.is_screen(screen):
+        sys.exit(f"Unknown screen {screen!r}. Try: "
+                 f"{', '.join(screens.SCREENS)}, off")
+    rules = block.setdefault("rules", [])
+    if any(isinstance(rule, dict) and rule.get("name") == name
+           for rule in rules):
+        sys.exit(f"There is a rule called {name!r} already. Remove it first: "
+                 f"g510 autoscreen del {name}")
+    when = {}
+    rule = {"name": name, "screen": screen, "when": when}
+    for item in args[2:]:
+        key, sep, value = item.partition("=")
+        if not sep:
+            sys.exit(f"{item!r} is not a condition. Conditions are key=value, "
+                     f"e.g. playing=true. Try: {', '.join(sorted(autoscreen.CONDITIONS))}")
+        key = key.strip()
+        if key == "hold":
+            rule["hold_seconds"] = _seconds(value, "hold")
+        elif key in autoscreen.CONDITIONS:
+            when[key] = _value(value)
+        else:
+            sys.exit(f"Unknown condition {key!r}. Try: "
+                     + ", ".join(sorted(autoscreen.CONDITIONS)))
+    if not when:
+        sys.exit("A rule needs at least one condition. To catch everything "
+                 "the rules above miss, use: g510 autoscreen set fallback "
+                 "<screen>")
+    rules.append(rule)
+    save_config(settings)
+    reload_agent()
+    print(f"rule {name!r} -> {screen}  ({_condition_line(rule)})")
+
+
+def _rule_index(rules, target):
+    """A rule's position, by name or by its number in the list."""
+    for index, rule in enumerate(rules):
+        if isinstance(rule, dict) and str(rule.get("name")) == target:
+            return index
+    if target.isdigit() and 1 <= int(target) <= len(rules):
+        return int(target) - 1
+    sys.exit(f"No rule called {target!r}. See: g510 autoscreen rules")
+
+
+def _autoscreen_del(settings, block, args):
+    if len(args) != 1:
+        sys.exit("Usage: g510 autoscreen del <name|number>")
+    rules = block.get("rules") or []
+    removed = rules.pop(_rule_index(rules, args[0]))
+    save_config(settings)
+    reload_agent()
+    print(f"rule {removed.get('name')!r} removed")
+
+
+def _autoscreen_move(settings, block, args):
+    """Priority is order, so this is how a rule is made to count more."""
+    if len(args) != 2:
+        sys.exit("Usage: g510 autoscreen move <name> up|down|first|last|<n>")
+    rules = block.get("rules") or []
+    index = _rule_index(rules, args[0])
+    rule = rules.pop(index)
+    where = args[1].lower()
+    if where == "up":
+        index = max(0, index - 1)
+    elif where == "down":
+        index = min(len(rules), index + 1)
+    elif where == "first":
+        index = 0
+    elif where == "last":
+        index = len(rules)
+    elif where.isdigit() and 1 <= int(where) <= len(rules) + 1:
+        index = int(where) - 1
+    else:
+        sys.exit("Say up, down, first, last, or a position from 1")
+    rules.insert(index, rule)
+    save_config(settings)
+    reload_agent()
+    print(f"rule {rule.get('name')!r} is now number {index + 1}")
+    _autoscreen_rules(block, heading=False)
+
+
+def _autoscreen_patterns(settings, block, which, args):
+    """`games` and `nogames`: the only part of game detection that is sure."""
+    field = "games" if which == "games" else "not_games"
+    patterns = list(block.get(field) or [])
+    if not args:
+        print(f"\n  counted as games:      "
+              + (", ".join(block.get("games") or []) or "the built-in list only"))
+        print(f"  never counted as games: "
+              + (", ".join(block.get("not_games") or []) or "nothing"))
+        print(f"\n  list one with: g510 autoscreen {which} "
+              "<name or bundle id, globs fine>")
+        print(f"  take one back:  g510 autoscreen {which} remove <pattern>")
+        return
+    if args[0].lower() in ("remove", "del", "delete"):
+        wanted = args[1:]
+        if not wanted:
+            sys.exit(f"Say which pattern to remove: g510 autoscreen {which} "
+                     "remove <pattern>")
+        missing = [item for item in wanted if item not in patterns]
+        if missing:
+            sys.exit(f"Not in {field}: {', '.join(missing)}")
+        block[field] = [item for item in patterns if item not in wanted]
+        save_config(settings)
+        reload_agent()
+        print(f"{field} -> {', '.join(block[field]) or 'nothing'}")
+        return
+    wanted = args[1:] if args[0].lower() in ("add", "new") else args
+    if not wanted:
+        sys.exit(f"Say which pattern to add: g510 autoscreen {which} "
+                 "<name or bundle id>")
+    added = [item for item in wanted if item not in patterns]
+    block[field] = patterns + added
+    save_config(settings)
+    reload_agent()
+    print(f"{field} -> {', '.join(block[field])}")
+
+
+def _autoscreen_set(settings, block, args):
+    if len(args) != 2 or args[0] not in SETTING_KEYS:
+        sys.exit("Usage: g510 autoscreen set " + "|".join(SETTING_KEYS)
+                 + " <value>")
+    key, value = args[0], args[1].strip()
+    if key == "fallback":
+        if value.lower() in ("", "none", "keep", "-"):
+            block[key] = ""
+        elif value == "off" or value in screens.SCREENS:
+            block[key] = value
+        else:
+            sys.exit(f"Fallback must be a screen, 'off', or '' to leave the "
+                     f"screen alone. Try: {', '.join(screens.SCREENS)}")
+    else:
+        block[key] = _seconds(value, key)
+    save_config(settings)
+    reload_agent()
+    print(f"autoscreen {key} -> {block[key] if block[key] != '' else '(keep)'}")
+
+
+def cmd_autoscreen(args):
+    """Switch the display by what the Mac is doing - the whole policy is
+    config, and this is the part of it worth typing."""
+    settings = config.load()
+    block = settings.setdefault("autoscreen", {})
+    if not args:
+        _autoscreen_status(settings, block)
+        return
+    head, rest = args[0].lower(), args[1:]
+    if head in ("status", "show", "preview"):
+        _autoscreen_status(settings, block)
+        return
+    if head in ("freeze", "frozen", "unfreeze", "thaw"):
+        # Held or released by the agent: this is runtime state, so there is
+        # nothing to write and nothing to reload.
+        action = "unfreeze" if head in ("unfreeze", "thaw") else "freeze"
+        reply = agent_reply("autoscreen", action=action)
+        if reply is None:
+            sys.exit("No agent running - the freeze lives in the agent, so "
+                     "there is nothing to hold or release.")
+        print(f"autoscreen {'unfrozen' if action == 'unfreeze' else 'frozen'}"
+              + ("" if reply.get("enabled") else " (autoscreen is off anyway)"))
+        return
+    if head in ("on", "off", "enable", "disable"):
+        block["enabled"] = head in ("on", "enable")
+        save_config(settings)
+        reload_agent()
+        if block["enabled"]:
+            # Turning it on means wanting it to work, so a freeze left over
+            # from earlier is released rather than silently defeating it.
+            agent_reply("autoscreen", action="unfreeze")
+        print(f"autoscreen -> {'on' if block['enabled'] else 'off'}")
+        if block["enabled"] and not (block.get("rules") or []):
+            print("  (there are no rules, so it will not switch anything)")
+        return
+    if head in ("rules", "list"):
+        _autoscreen_rules(block)
+        return
+    if head == "add":
+        _autoscreen_add(settings, block, rest)
+        return
+    if head in ("del", "delete", "remove"):
+        _autoscreen_del(settings, block, rest)
+        return
+    if head == "move":
+        _autoscreen_move(settings, block, rest)
+        return
+    if head in ("games", "nogames"):
+        _autoscreen_patterns(settings, block, head, rest)
+        return
+    if head == "set":
+        _autoscreen_set(settings, block, rest)
+        return
+    sys.exit(f"Unknown autoscreen command {args[0]!r}. Try: g510 --help")
+
+
+# -- triggers --------------------------------------------------------------
+
+TRIGGER_SET = ("check_seconds", "sound")
+
+
+def _trigger_seconds(rule):
+    """How long a rule shows for, or 0 when it holds instead."""
+    try:
+        return float(rule.get("seconds") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _trigger_rules(block):
+    return [rule for rule in (block.get("rules") or [])
+            if isinstance(rule, dict)]
+
+
+def _trigger_list(block, heading=True):
+    rules = _trigger_rules(block)
+    if heading:
+        print()
+    if not rules:
+        print("  no triggers - nothing of your own is being watched")
+        return
+    for index, rule in enumerate(rules, 1):
+        name = str(rule.get("name") or "?")
+        screen = str(rule.get("screen") or "?")
+        seconds = _trigger_seconds(rule)
+        kind = f"{seconds:g}s" if seconds > 0 else "holds"
+        print(f"  {index:2}  {name:14} {screen:8} {kind:7} "
+              f"{_condition_line(rule)}")
+    if heading:
+        print("\n  'holds' keeps its screen up for as long as the condition "
+              "holds.")
+        print("  a number of seconds fires once, the moment it becomes true, "
+              "then lets go.")
+        print("  conditions: " + ", ".join(sorted(autoscreen.CONDITIONS)))
+        print("  e.g. g510 trigger add build status seconds=8 "
+              "command='test -f /tmp/build.ok'")
+
+
+def _trigger_status(settings, block):
+    rules = _trigger_rules(block)
+    held = [rule for rule in rules if not _trigger_seconds(rule)]
+    events = [rule for rule in rules if _trigger_seconds(rule)]
+    print(f"  enabled    {'yes' if block.get('enabled', True) else 'no'}")
+    print(f"  checking   every {block.get('check_seconds', 2)}s")
+    print(f"  watching   {len(events)} firing, {len(held)} holding"
+          + ("" if rules else " - nothing"))
+    if block.get("sound"):
+        print(f"  rings      {block['sound']} when one fires")
+    _trigger_list(block)
+
+
+def _trigger_index(rules, target):
+    """A trigger's position, by name or by its number in the list."""
+    for index, rule in enumerate(rules):
+        if isinstance(rule, dict) and str(rule.get("name")) == target:
+            return index
+    kept = [rule for rule in rules if isinstance(rule, dict)]
+    if target.isdigit() and 1 <= int(target) <= len(kept):
+        wanted = kept[int(target) - 1]
+        for index, rule in enumerate(rules):
+            if rule is wanted:
+                return index
+    sys.exit(f"No trigger called {target!r}. See: g510 trigger list")
+
+
+def _trigger_add(settings, block, args):
+    if len(args) < 2:
+        sys.exit("Usage: g510 trigger add <name> <screen> [seconds=N] "
+                 "key=value...\n"
+                 "  e.g. g510 trigger add build status seconds=8 "
+                 "command='test -f /tmp/build.ok'\n"
+                 "       g510 trigger add afk clock idle=300\n"
+                 "  leave seconds out (or 0) to hold the screen instead of "
+                 "firing once")
+    name, screen = args[0], args[1]
+    if not autoscreen.is_screen(screen):
+        sys.exit(f"Unknown screen {screen!r}. Try: "
+                 f"{', '.join(screens.SCREENS)}, off")
+    rules = block.setdefault("rules", [])
+    if any(str(rule.get("name")) == name for rule in _trigger_rules(block)):
+        sys.exit(f"There is a trigger called {name!r} already. Remove it "
+                 f"first: g510 trigger del {name}")
+    when = {}
+    rule = {"name": name, "screen": screen, "when": when}
+    for item in args[2:]:
+        key, sep, value = item.partition("=")
+        if not sep:
+            sys.exit(f"{item!r} is not a condition. Conditions are key=value, "
+                     f"e.g. idle=300. Try: "
+                     + ", ".join(sorted(autoscreen.CONDITIONS)))
+        key = key.strip()
+        if key == "seconds":
+            rule["seconds"] = _seconds(value, "seconds")
+        elif key == "hold":
+            rule["hold_seconds"] = _seconds(value, "hold")
+        elif key == "sound":
+            rule["sound"] = value
+        elif key in autoscreen.CONDITIONS:
+            when[key] = _value(value)
+        else:
+            sys.exit(f"Unknown condition {key!r}. Try: "
+                     + ", ".join(sorted(autoscreen.CONDITIONS)))
+    if not when:
+        sys.exit("A trigger needs at least one condition to watch for.")
+    rules.append(rule)
+    save_config(settings)
+    reload_agent()
+    seconds = _trigger_seconds(rule)
+    print(f"trigger {name!r} -> {screen}  ({_condition_line(rule)})"
+          + (f"  fires once, for {seconds:g}s" if seconds > 0
+             else "  holds the screen while true"))
+
+
+def _trigger_del(settings, block, args):
+    if len(args) != 1:
+        sys.exit("Usage: g510 trigger del <name|number>")
+    rules = block.get("rules") or []
+    removed = rules.pop(_trigger_index(rules, args[0]))
+    save_config(settings)
+    reload_agent()
+    print(f"trigger {removed.get('name')!r} removed")
+
+
+def _trigger_set(settings, block, args):
+    if len(args) != 2 or args[0] not in TRIGGER_SET:
+        sys.exit("Usage: g510 trigger set " + "|".join(TRIGGER_SET)
+                 + " <value>")
+    key, value = args[0], args[1].strip()
+    if key == "check_seconds":
+        block[key] = _seconds(value, key)
+    else:
+        if not alerts.sound_path(value):
+            sys.exit(f"No system sound {value!r}. Try one of: "
+                     + ", ".join(alerts.available_sounds())[:200])
+        block[key] = value
+    save_config(settings)
+    reload_agent()
+    print(f"triggers {key} -> {block[key]}")
+
+
+def cmd_trigger(args):
+    """Causes of the user's own: a screen for something they care about.
+
+    What a trigger watches is config, and so is how long it shows; the agent
+    is only needed to fire one by hand.
+    """
+    settings = config.load()
+    block = settings.setdefault("triggers", {})
+    head = args[0].lower() if args else "list"
+    rest = args[1:]
+    if head in ("list", "rules", "status", "show"):
+        _trigger_status(settings, block)
+        return
+    if head in ("on", "off", "enable", "disable"):
+        block["enabled"] = head in ("on", "enable")
+        save_config(settings)
+        reload_agent()
+        print(f"triggers -> {'on' if block['enabled'] else 'off'}")
+        if block["enabled"] and not _trigger_rules(block):
+            print("  (there are no triggers, so nothing is being watched)")
+        return
+    if head == "add":
+        _trigger_add(settings, block, rest)
+        return
+    if head in ("del", "delete", "remove"):
+        _trigger_del(settings, block, rest)
+        return
+    if head == "set":
+        _trigger_set(settings, block, rest)
+        return
+    if head in ("fire", "run", "now"):
+        if not rest:
+            sys.exit("Usage: g510 trigger fire <name>")
+        reply = _ask_agent({"cmd": "trigger", "action": "fire",
+                            "name": rest[0]})
+        print(f"{reply.get('fired')} -> {reply.get('screen')} for "
+              f"{float(reply.get('seconds') or 0):g}s")
+        return
+    sys.exit(f"Unknown trigger command {args[0]!r}. Try: g510 --help")
+
+
+TIMER_SET = ("show_seconds", "ack_seconds", "sound")
+NOTE_SET = ("poll_seconds", "show_seconds", "banners_seconds", "sound",
+            "apps", "banners")
+
+
+def _ask_agent(payload):
+    """Send one request to the agent, or stop with the reason."""
+    if not ipc.is_running():
+        sys.exit("The agent keeps the countdowns, and it is not running.\n"
+                 "  start it with: g510 start")
+    try:
+        reply = ipc.request(payload)
+    except OSError as exc:
+        sys.exit(f"Could not reach the agent ({exc}). Try: g510 start")
+    if not reply.get("ok"):
+        sys.exit(reply.get("error") or "the agent refused that")
+    return reply
+
+
+def _running_timers():
+    """The countdowns the agent holds, or None when there is no agent."""
+    if not ipc.is_running():
+        return None
+    try:
+        reply = ipc.request({"cmd": "timer", "action": "list"})
+    except OSError:
+        return None
+    return reply.get("timers") if reply.get("ok") else None
+
+
+def _timer_status(settings, block):
+    enabled = block.get("enabled", True)
+    print(f"  enabled    {'yes' if enabled else 'no'}")
+    print(f"  rings      {block.get('sound') or '(nothing)'} - "
+          f"{block.get('show_seconds', 10)}s when one ends, "
+          f"{block.get('ack_seconds', 2.5)}s when one starts")
+    presets = block.get("presets") or {}
+    if presets:
+        print("  presets")
+        for name, value in presets.items():
+            try:
+                span = timers.left(timers.parse_duration(value))
+            except timers.DurationError as exc:
+                span = f"(broken: {exc})"
+            print(f"    {name:10} {value:8} {span}")
+    else:
+        print("  presets    none are set up - g510 timer preset pomodoro 25m")
+    running = _running_timers()
+    if running is None:
+        print("  running    (the agent is not running, so nothing is counting)")
+    elif not running:
+        print("  running    nothing")
+    else:
+        print("  running")
+        for index, item in enumerate(running, 1):
+            label = item.get("label") or item.get("name") or "timer"
+            print(f"    {index}  {label:16} "
+                  f"{timers.left(item.get('left') or 0)}")
+    print("\n  bind a key to one: g510 bind G5 timer pomodoro")
+
+
+def cmd_timer(args):
+    """Countdowns the display rings out. Presets live in the config; what is
+    counting down right now lives in the agent, because only it can tick."""
+    settings = config.load()
+    block = settings.setdefault("timers", {})
+    head = args[0].lower() if args else "list"
+    rest = args[1:]
+    if head in ("list", "status", "show"):
+        _timer_status(settings, block)
+        return
+    if head in ("on", "off", "enable", "disable"):
+        block["enabled"] = head in ("on", "enable")
+        save_config(settings)
+        reload_agent()
+        print(f"timers -> {'on' if block['enabled'] else 'off'}")
+        return
+    if head == "start":
+        if not rest:
+            sys.exit("Usage: g510 timer start <10m|pomodoro> [label]\n"
+                     "  a preset name or a length of time - both work the same")
+        reply = _ask_agent({"cmd": "timer", "action": "start",
+                            "value": rest[0], "label": " ".join(rest[1:])})
+        item = reply.get("timer") or {}
+        label = item.get("label") or item.get("name") or rest[0]
+        until = item.get("until")
+        ends = time.strftime("%H:%M", time.localtime(until)) if until else "?"
+        print(f"{label}: {timers.left(item.get('seconds') or 0)}, "
+              f"ends {ends}")
+        return
+    if head == "cancel":
+        if not rest:
+            sys.exit("Usage: g510 timer cancel <number|all>")
+        reply = _ask_agent({"cmd": "timer", "action": "cancel",
+                            "value": rest[0]})
+        gone = reply.get("cancelled") or []
+        for item in gone:
+            label = item.get("label") or item.get("name") or "timer"
+            print(f"cancelled {label}")
+        return
+    if head == "preset":
+        if len(rest) < 2:
+            sys.exit("Usage: g510 timer preset <name> <10m>\n"
+                     "  e.g. g510 timer preset tea 3m")
+        name, value = rest[0], " ".join(rest[1:])
+        try:
+            span = timers.parse_duration(value)
+        except timers.DurationError as exc:
+            sys.exit(str(exc))
+        block.setdefault("presets", {})[name] = value
+        save_config(settings)
+        reload_agent()
+        print(f"preset {name} -> {value} ({timers.left(span)})")
+        return
+    if head == "set":
+        if len(rest) != 2 or rest[0] not in TIMER_SET:
+            sys.exit("Usage: g510 timer set " + "|".join(TIMER_SET)
+                     + " <value>")
+        key, value = rest[0], rest[1].strip()
+        if key == "sound":
+            if not alerts.sound_path(value):
+                sys.exit(f"No system sound {value!r}. Try one of: "
+                         + ", ".join(alerts.available_sounds())[:200])
+            block[key] = value
+        else:
+            block[key] = _seconds(value, key)
+        save_config(settings)
+        reload_agent()
+        print(f"timers {key} -> {block[key]}")
+        return
+    sys.exit(f"Unknown timer command {args[0]!r}. Try: g510 --help")
+
+
+def cmd_shortcut(args):
+    """Run a macOS Shortcut, or say which ones are running.
+
+    What is running lives in the agent rather than the config file, the
+    way countdowns do: only it holds the processes, and only it knows
+    which screen each run was given - which is why every form of this
+    asks the agent instead of working it out here.
+    """
+    head = args[0].lower() if args else "list"
+    rest = args[1:]
+    if head in ("list", "status", "show"):
+        reply = _ask_agent({"cmd": "shortcut", "action": "list"})
+        if not reply.get("available"):
+            print(f"  none      {reply.get('bin')} is not on this machine - "
+                  "Apple Shortcuts is macOS-only")
+            return
+        running = reply.get("running") or []
+        if not running:
+            print("  no shortcuts running")
+            return
+        for item in running:
+            print(f"  {item['name']}  screen {item['screen']}  "
+                  f"handle {item['handle']}  {item['seconds']}s"
+                  + ("  on the panel" if item.get("shown") else ""))
+        print("  draw at:  PUT /v1/screens/<screen> "
+              '{"handle": "shortcut", "ops": [...]}')
+        return
+    if head == "run":
+        if not rest:
+            sys.exit('Usage: g510 shortcut run "Name From The Shortcuts App"'
+                     "\n  g510 shortcut list says which are running, and "
+                     "which screen each got")
+        reply = _ask_agent({"cmd": "shortcut", "action": "run",
+                            "name": " ".join(rest)})
+        doing = "already running" if reply.get("already") else "running"
+        print(f"{reply.get('name')} {doing} - screen {reply.get('screen')}, "
+              f"handle {reply.get('handle')}")
+        print("  the panel moves to it on its first frame; "
+              "g510 shortcut stop puts the display back")
+        return
+    if head == "stop":
+        if not rest:
+            sys.exit("Usage: g510 shortcut stop <name|all>")
+        value = "all" if [part.lower() for part in rest] == ["all"] \
+            else " ".join(rest)
+        reply = _ask_agent({"cmd": "shortcut", "action": "stop",
+                            "value": value})
+        stopped = reply.get("stopped") or []
+        if stopped:
+            for name in stopped:
+                print(f"stopping {name}")
+        else:
+            print("nothing was running")
+        return
+    sys.exit("Usage: g510 shortcut [list | run <name> | stop <name|all>]")
+
+
+def _discord_read(block, count=3):
+    """One read of the channel the chat app has open, printed."""
+    import notify
+    if not notify.AVAILABLE:
+        # A chat window is read off its Accessibility tree, which Wayland
+        # will not hand an unprivileged client - the same wall that rules
+        # out per-app profiles (LINUX.md). The chat still reaches the
+        # panel here, through the Vencord plugin over the link port.
+        print("  window     not read on Linux - a chat window is a "
+              "macOS-only source")
+        print("             the Vencord plugin reads chat here: "
+              "g510 discord channels")
+        return
+    found = notify.probe(block, count=count)
+    trusted = found.get("trusted")
+    print(f"  access     {'granted' if trusted else 'missing'}")
+    if not trusted:
+        print("             the agent needs it to read a window - "
+              "run: g510 permissions")
+    app = found.get("app")
+    if app:
+        print(f"  app        {app}")
+        print(f"  channel    {found.get('channel') or '(nothing open)'}")
+        print(f"  read in    {found.get('waited', 0.0):.2f}s")
+    else:
+        print(f"  app        {found.get('error') or 'not running'}")
+        print("             install and open Discord or Vesktop, or add "
+              "another app with: g510 discord set apps <id,name>")
+        return
+    messages = found.get("messages") or []
+    if messages:
+        print("  latest")
+        for message in messages:
+            author = message.get("author") or "?"
+            stamp = message.get("time") or ""
+            print(f"    {author:16} {stamp:6} {message.get('text') or ''}")
+    else:
+        print("  (the window gave up no messages - is a channel open in it?)")
+
+
+def _banners_status(block):
+    """What the other source - everything macOS was told - is doing.
+
+    There is no window to probe here: the store either opens or it does
+    not, and it is the agent that reads it. So this says the setting, and
+    asks the store once for whether it can be read at all.
+    """
+    import notify
+    if not notify.AVAILABLE:
+        # macOS keeps a store of everything it was told and this reads it
+        # back; a Linux desktop hands each notification to the session and
+        # keeps no history for an agent to read.
+        print("  banners    not read on Linux - there is no notification "
+              "store to read")
+        return
+    if not block.get("enabled", True):
+        # One switch stands for the whole channel: both sources are read by
+        # the same watcher, so saying "banners on" here would be a lie.
+        print("  banners    (off with everything else - g510 discord on)")
+        return
+    reader = notify.Notifications(block)
+    reader.poll()                      # the first poll only draws its line
+    found = reader.status()
+    print(f"  banners    {'on' if found['wanted'] else 'off'}"
+          f" (show {found['seconds']:g}s)")
+    if found["error"]:
+        print(f"             {found['error']}")
+    elif found["wanted"]:
+        print("             from the store macOS keeps - about five "
+              "seconds behind, in one batch")
+
+
+def _client(action, **payload):
+    """Ask the agent to talk to the Vencord plugin, or stop with why not."""
+    reply = agent_reply("vencord", action=action, **payload)
+    if reply is None:
+        sys.exit("the agent is not running - it is what holds the "
+                 "connection to the plugin")
+    if not reply.get("ok"):
+        detail = reply.get("error") or "the plugin did not take it"
+        waiting = int(reply.get("status", {}).get("waiting") or 0)
+        if waiting:
+            detail += f" ({waiting} command waiting for the plugin)"
+        sys.exit(detail)
+    return reply
+
+
+def _client_line(reply):
+    """One line saying where the plugin side stands."""
+    state = reply.get("state") or {}
+    if reply.get("connected"):
+        channel = state.get("channel") or {}
+        where = str(channel.get("name") or "(nothing open)")
+        count = len(state.get("channels") or [])
+        print(f"  client     connected - {where}, {count} channels")
+        return
+    seen = reply.get("seen")
+    how = f"last push {int(seen)}s ago" if seen else "never connected"
+    print(f"  client     not connected ({how})")
+    if reply.get("error"):
+        print(f"             {reply['error']}")
+
+
+def _wait_for_ack(sent, seconds=2.5):
+    """What the plugin said about the command, once it has run it.
+
+    Commands are handed over and executed on the plugin's own schedule, so
+    "accepted" is not "done". The plugin reports back in its next push of
+    state, which arrives about once a second - so waiting for that one line
+    is what turns a fire-and-forget into an answer.
+    """
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        status = agent_reply("vencord", action="state")
+        ack = ((status or {}).get("state") or {}).get("ack") or {}
+        if ack.get("n") == sent.get("n"):
+            return ack
+        time.sleep(0.25)
+    return {}
+
+
+def _discord_client(head, rest):
+    """The Discord client behind the screen: read it, or tell it something.
+
+    Everything here goes through the agent, because the agent is what the
+    plugin talks to - the CLI never reaches into Discord itself, and never
+    has to: what the plugin found is already in the agent's hands.
+    """
+    if head == "channels":
+        reply = _client("state")
+        _client_line(reply)
+        channels = (reply.get("state") or {}).get("channels") or []
+        if not channels:
+            print("  (no channels - open Vesktop and give it a second)")
+            return
+        for row in channels:
+            if row.get("current"):
+                mark = ">"
+            elif row.get("mentions"):
+                mark = "@"
+            elif row.get("unread"):
+                mark = "*"
+            else:
+                mark = " "
+            extra = (f"  x{row['mentions']}" if row.get("mentions") else "")
+            print(f"    {mark} {row.get('name')}{extra}")
+        print("  > here now, * unread, @ mentions")
+        return
+    if head == "history":
+        limit = 10
+        if rest:
+            try:
+                limit = max(1, int(rest[0]))
+            except ValueError:
+                sys.exit(f"g510 discord history [n], not {rest[0]!r}")
+        reply = _client("state")
+        state = reply.get("state") or {}
+        channel = state.get("channel") or {}
+        messages = state.get("messages") or []
+        _client_line(reply)
+        if not messages:
+            print("  (nothing read yet - pick one: g510 discord open <name>)")
+            return
+        for message in messages[-limit:]:
+            text = str(message.get("text") or "").replace("\n", " ")
+            if message.get("reply_to"):
+                text = f"(re: {message['reply_to']}) {text}"
+            # The reference is what `reply` is given afterwards: the tail
+            # of the id, so nobody has to read a nineteen digit number off
+            # a terminal to answer one particular message.
+            print(f"    {link.reference(message)} {message.get('time')}  "
+                  f"{str(message.get('author'))[:15]:15} {text}")
+        print(f"  reply to one: g510 discord reply "
+              f"{link.reference(messages[-1])} <text>")
+        if state.get("has_more"):
+            print(f"  ({len(messages)} held; more before these: "
+                  "g510 discord older)")
+        print(f"  {channel.get('name') or '?'}")
+        return
+
+    # Reading and writing are the plugin's; the browser is the agent's own
+    # runtime state, so it answers whether the keys are taken or not even
+    # when Vesktop is not running at all.
+    if head == "browse":
+        want = None
+        if rest:
+            word = rest[0].lower()
+            if word not in ("on", "off", "yes", "no", "true", "false"):
+                sys.exit("Usage: g510 discord browse [on|off]")
+            want = word in ("on", "yes", "true")
+        sent = _client("browse", **({"on": want} if want is not None else {}))
+        print(f"  discord browse {'is on' if sent.get('active') else 'is off'}")
+        if want and not sent.get("active"):
+            print("  (nothing let it in? - the log says why: "
+                  "~/Library/Logs/g510.log)")
+        return
+
+    # The four that change something in Discord.
+    if head == "older":
+        limit = int(rest[0]) if rest and str(rest[0]).isdigit() else 30
+        sent = _client("older", limit=limit)
+    elif head == "open":
+        if not rest:
+            sys.exit("Usage: g510 discord open <channel>")
+        sent = _client("open", name=" ".join(rest))
+    elif head == "say":
+        if not rest:
+            sys.exit('Usage: g510 discord say "hello there"')
+        sent = _client("say", text=" ".join(rest))
+    else:                                   # reply
+        if len(rest) < 2:
+            sys.exit("Usage: g510 discord reply <#ref|last> <text>")
+        sent = _client("reply", id=rest[0], text=" ".join(rest[1:]))
+    ack = _wait_for_ack(sent)
+    if ack and not ack.get("ok"):
+        sys.exit(f"the plugin could not: {ack.get('error')}")
+    if not ack:
+        print("handed over - the plugin has not run it yet")
+        return
+    if head == "open":
+        print(f"opening: {sent.get('channel', {}).get('name')}")
+    elif head == "older":
+        print(f"asked for {limit} older messages - "
+              "g510 discord history in a second")
+    else:
+        print("sent")
+
+
+def cmd_discord(args):
+    """Reading chat off the panel - Discord keeps its messages in its own
+    window rather than telling macOS, so this reads the window itself.
+
+    Only the channel left open in the app can be read: that is a limit of
+    what Discord draws, not of this. Everything else the machine has to say
+    arrives through macOS instead, off the store macOS keeps, which is the
+    `banners` setting below.
+
+    `channels`, `history`, `older`, `open`, `say` and `reply` are the other
+    half: a Vencord plugin inside Vesktop reads the whole client and hands
+    it to the agent, which is what the Discord screen draws.
+    """
+    settings = config.load()
+    block = settings.setdefault("notifications", {})
+    head = args[0].lower() if args else "show"
+    rest = args[1:]
+    if head in ("channels", "history", "older", "open", "say", "reply",
+                "browse"):
+        return _discord_client(head, rest)
+    if head in ("on", "off", "enable", "disable"):
+        block["enabled"] = head in ("on", "enable")
+        save_config(settings)
+        reload_agent()
+        print(f"chat reading -> {'on' if block['enabled'] else 'off'}")
+        return
+    if head == "set":
+        if len(rest) != 2 or rest[0] not in NOTE_SET:
+            sys.exit("Usage: g510 discord set " + "|".join(NOTE_SET)
+                     + " <value>")
+        key, value = rest[0], rest[1].strip()
+        if key in ("poll_seconds", "show_seconds", "banners_seconds"):
+            block[key] = _seconds(value, key)
+        elif key == "apps":
+            block[key] = [item.strip() for item in value.split(",")
+                          if item.strip()]
+        elif key == "banners":
+            parsed = _value(value)
+            if not isinstance(parsed, bool):
+                sys.exit(f"banners must be on or off, not {value!r}")
+            block[key] = parsed
+        else:
+            block[key] = value
+        save_config(settings)
+        reload_agent()
+        print(f"notifications {key} -> {block[key]}")
+        return
+    if head == "apps":
+        import notify
+        if not notify.AVAILABLE:
+            # The list is what the macOS window reader looks for, and there
+            # is no window to read here (linux/notify.py).
+            print("  apps       not looked for on Linux - the window "
+                  "reader is macOS-only")
+            return
+        print("  looking for:")
+        for name in block.get("apps") or []:
+            print(f"    {name}")
+        pid, name = notify.find_app(block.get("apps") or notify.DEFAULT_APPS)
+        print(f"  running:   {name if name else 'none of them'}")
+        return
+    if head in ("show", "status", "read", "probe", "test"):
+        if not block.get("enabled", True):
+            print("  (reading is off - turn it on: g510 discord on)")
+        _discord_read(block)
+        _banners_status(block)
+        return
+    sys.exit(f"Unknown discord command {args[0]!r}. Try: g510 --help")
+
+
+BIN_PATH = os.path.expanduser("~/.local/bin/g510")
 
 def install_cli_tool():
     """Put a `g510` wrapper on PATH, pointing at however this was installed."""
@@ -892,6 +2126,49 @@ def cmd_run(_args):
     daemon.main()
 
 
+def cmd_api(args):
+    """Show or set the API other programs hook into.
+
+    Everything it changes lives in the `api` block, so the agent picks
+    it up through the same reload every other setting uses - and the
+    port is reopened by that reload, exactly like the Discord link's.
+    Nothing here touches the keyboard, which the agent is holding.
+    """
+    settings = config.load()
+    block = settings.setdefault("api", {})
+    if args:
+        head = args[0].lower()
+        if head in ("on", "enable", "enabled"):
+            block["enabled"] = True
+        elif head in ("off", "disable", "disabled"):
+            block["enabled"] = False
+        elif head in ("port", "listen"):
+            if len(args) < 2:
+                sys.exit("Usage: g510 api port <1-65535>")
+            try:
+                port = int(args[1])
+            except ValueError:
+                sys.exit(f"API port must be a number, not {args[1]!r}")
+            if not 1 <= port <= 65535:
+                sys.exit("API port must be between 1 and 65535")
+            block["port"] = port
+        else:
+            sys.exit("Usage: g510 api [on|off] [port N]")
+        save_config(settings)
+        reload_agent()
+    enabled = bool(block.get("enabled", True))
+    try:
+        port = int(block.get("port", api.DEFAULT_PORT) or api.DEFAULT_PORT)
+    except (TypeError, ValueError):
+        port = api.DEFAULT_PORT
+    state = "on" if enabled else "off"
+    print(f"api {state}, http://127.0.0.1:{port}/v1"
+          if enabled else f"api {state}")
+    if enabled:
+        print("  anything on this Mac can drive the keyboard and read "
+              "your config")
+
+
 def cmd_gui(_args):
     import gui
     gui.main()
@@ -902,13 +2179,20 @@ COMMANDS = {
     "poweron": cmd_poweron, "mkeys": cmd_mkeys, "watch": cmd_watch,
     "lcd": cmd_lcd, "bindings": cmd_bindings, "bind": cmd_bind,
     "config": cmd_config, "permissions": cmd_permissions,
-    "brightness": cmd_brightness, "record": cmd_record, "macros": cmd_macros,
+    "brightness": cmd_brightness, "beat": cmd_beat, "api": cmd_api,
+    "record": cmd_record, "macros": cmd_macros,
     "profile": cmd_profile, "profiles": cmd_profile, "next": cmd_next,
     "bank": cmd_bank, "switch": cmd_switch,
     "printer": cmd_printer, "claude": cmd_claude, "install": cmd_install,
     "verify": cmd_verify, "iso": cmd_iso, "leds": cmd_leds,
     "gauge": cmd_gauge, "start": cmd_start, "stop": cmd_stop,
     "status": cmd_status, "run": cmd_run, "gui": cmd_gui,
+    "autoscreen": cmd_autoscreen, "auto": cmd_autoscreen,
+    "trigger": cmd_trigger, "triggers": cmd_trigger,
+    "timer": cmd_timer, "timers": cmd_timer,
+    "shortcut": cmd_shortcut, "shortcuts": cmd_shortcut,
+    "discord": cmd_discord, "chat": cmd_discord, "notifications": cmd_discord,
+    "menu": cmd_menu, "note": cmd_note,
 }
 
 

@@ -5,6 +5,14 @@ __pycache__/
 build/
 dist/
 build-venv/
+*.spec
 *.deb
 *.buildinfo
 *.changes
+TASKS.md
+
+# The Bad Apple playback experiment: the video, the audio it was cut
+# from, the encoded `.g5ba` and the converter that reads it. Nothing here
+# belongs in a repository of a keyboard driver.
+badapple*
+*.g5ba

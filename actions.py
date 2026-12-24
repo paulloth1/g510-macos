@@ -189,8 +189,13 @@ def play_macro(steps):
             send_chord(chord)
 
 
-def dispatch(binding, macros=None):
-    """Run one binding dict, e.g. {"type": "keys", "keys": "cmd+c"}."""
+def dispatch(binding, macros=None, hooks=None):
+    """Run one binding dict, e.g. {"type": "keys", "keys": "cmd+c"}.
+
+    `hooks` carries the binding kinds only the agent can do - starting a
+    countdown, for one - because those need something alive to keep counting.
+    Without hooks, such a binding says so instead of pretending it worked.
+    """
     if not binding:
         return
     if not isinstance(binding, dict):
@@ -213,6 +218,8 @@ def dispatch(binding, macros=None):
         if not steps:
             raise ActionError(f"No recorded macro called {name!r}")
         play_macro(steps)
+    elif kind in (hooks or {}):
+        hooks[kind](binding)
     else:
         raise ActionError(f"Unknown binding type {kind!r}")
 
@@ -248,6 +255,16 @@ def describe(binding):
         return f"open {_as_text(binding.get('name')) or '?'}"
     if kind == "macro":
         return f"macro {_as_text(binding.get('name')) or '?'}"
+    if kind == "timer":
+        # Which one of the two fields is filled in does not matter - both
+        # name the same preset or the same length of time.
+        what = (_as_text(binding.get("preset")) or
+                _as_text(binding.get("seconds")))
+        return f"timer {_clip(what, 18) or '?'}"
+    if kind == "shortcut":
+        # The name the Shortcuts app knows it by - the field the CLI, the
+        # menu and the Settings tab all write for this type.
+        return f"shortcut {_clip(_as_text(binding.get('name')), 18) or '?'}"
     return str(kind)
 
 

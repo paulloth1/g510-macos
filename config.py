@@ -15,11 +15,101 @@ DEFAULTS = {
     "backlight": "#ffffff",
     "brightness": 100,
     "restore_backlight_on_start": True,
+    # The backlight dipping to the beat of the music - see beat.py. Off
+    # by default: it opens a system-wide audio tap, which is a thing to
+    # opt into rather than to find already running. `amount` is how far
+    # down it dips as a percentage, `decay` how long it takes to climb
+    # back to full, and `sensitivity` how eager the detector is - 50 is
+    # the middle of its range, 100 catches everything.
+    "beat": {"enabled": False, "amount": 60, "decay": 0.35,
+             "sensitivity": 50},
+    # The API any program on this Mac can hook into - see api.py. On by
+    # default because it is bound to 127.0.0.1 and costs nothing until
+    # something asks it a question, and because an interface nobody can
+    # find is not one anybody will write against.
+    "api": {"enabled": True, "port": 7420},
     "lcd": {
         "enabled": True,
         "screen": "status",
         "refresh_seconds": 1.0,
-        "cycle": ["status", "clock", "claude", "media", "app"],
+        # Any font family or PostScript name macOS knows: Cyrillic, Greek,
+        # CJK and emoji all draw as themselves, and anything this font has no
+        # glyph for falls back to one that does.
+        "font": "Menlo-Bold",
+        "cycle": ["status", "clock", "claude", "media", "app", "timers"],
+    },
+    # Switching the display by what the Mac is doing - see autoscreen.py.
+    # Rules are tried in the order they are written; the first whose `when`
+    # all holds wins, so the list is the priority. A screen may be "off",
+    # which blanks the display.
+    "autoscreen": {
+        "enabled": True,
+        "check_seconds": 2.0,
+        "idle_seconds": 60,
+        "hold_seconds": 3.0,
+        "manual_seconds": 600,
+        "fallback": "",
+        # App names or bundle ids that count as games - globs are fine, so
+        # "com.mojang.*" and "Minecraft*" both work. `not_games` wins over
+        # everything else, including these.
+        "games": [],
+        "not_games": [],
+        "rules": [
+            {"name": "game", "screen": "status", "when": {"game": True}},
+            {"name": "music", "screen": "media", "when": {"playing": True}},
+            {"name": "afk", "screen": "clock",
+             "when": {"idle": True, "playing": False}},
+            {"name": "working", "screen": "app", "when": {"active": True}},
+        ],
+    },
+    # Countdowns the display can show and a key can start. A preset is a
+    # length of time a binding can name instead of spelling out, as in
+    # {"type": "timer", "preset": "pomodoro"} on a G-key.
+    "timers": {
+        "enabled": True,
+        "presets": {"quick": "5m", "short": "10m", "pomodoro": "25m",
+                    "hour": "1h"},
+        # How long each one holds the display when it ends, or when it
+        # starts; 0 shows nothing and just rings.
+        "show_seconds": 10.0,
+        "ack_seconds": 2.5,
+        "sound": "Glass",
+    },
+    # Chat from apps that never hand anything to Notification Center - see
+    # notify.py. Only the channel left open in the app can be read, which is
+    # why the app has to be running at all.
+    "notifications": {
+        "enabled": True,
+        # Bundle ids or app names. Discord and Vesktop to start with.
+        "apps": ["dev.vencord.vesktop", "com.hnc.Discord", "com.hnc.DiscordPTB",
+                 "com.hnc.DiscordCanary", "Discord", "Vesktop"],
+        "poll_seconds": 2.0,
+        "show_seconds": 10.0,
+        "sound": "Glass",
+        # What every *other* app says through macOS, read back off the store
+        # macOS keeps. It commits in a batch a few seconds after the most
+        # recent notification, so these arrive late but never in pieces.
+        "banners": True,
+        "banners_seconds": 10.0,
+    },
+    # The Discord screen (P6): a Vencord plugin inside Vesktop talks to the
+    # agent over localhost, and this is where that server listens. The port
+    # has to equal HOST in `vencord/g510/index.ts` - the plugin has no way
+    # to read this file.
+    "vencord": {
+        "enabled": True,
+        "port": 47832,
+    },
+    # Causes the user writes themselves - see triggers.py. A rule with no
+    # `seconds` holds its screen while its conditions hold (it is tried
+    # before the autoscreen rules above); one with `seconds` fires once,
+    # when its conditions come true, and shows for that long. Conditions
+    # are autoscreen's own: app, playing, idle, fullscreen, running,
+    # command, ... `g510 trigger fire <name>` fires one from a shell.
+    "triggers": {
+        "enabled": True,
+        "check_seconds": 2.0,
+        "rules": [],
     },
     # The keys around the display. "next"/"prev" walk the cycle above,
     # "screen:<name>" jumps straight to one, "off" blanks the display.

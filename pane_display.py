@@ -4,14 +4,14 @@ Layout, refresh and the bodies of this pane's actions, as plain functions
 taking the window controller. The controller keeps the selectors - AppKit
 needs one object to send them to - and calls in here.
 """
-from AppKit import (NSAlert, NSBezelStyleRounded, NSButton, NSColor, NSFont,
-                    NSImageView, NSMakeRect, NSPopUpButton, NSSwitchButton,
-                    NSTextField)
+from AppKit import (NSAlert, NSBezelStyleRounded, NSButton, NSColor,
+                    NSFont, NSFontManager, NSImageView, NSMakeRect,
+                    NSPopUpButton, NSSwitchButton, NSTextField)
 
 import control
 import printer
 import screens
-from lcd import Canvas
+from lcd import Canvas, DEFAULT_FONT, set_font
 from widgets import CARD_WIDTH, SCREEN_LABELS, place, text
 
 
@@ -49,6 +49,24 @@ def fill_screen(win, content, height):
         win.lcd_key_popups[key] = popup
         x += 114
 
+    # The font every screen draws with - `lcd.font`. Families, not faces:
+    # the panel wants a name CoreText can resolve, and the current value is
+    # added if it is a PostScript name such as the default "Menlo-Bold".
+    content.addSubview_(place(
+        text("Text on the panel, in this font", 11, secondary=True),
+        16, height - 75, 260, 15))
+    win.font_popup = NSPopUpButton.alloc().initWithFrame_pullsDown_(
+        NSMakeRect(286, height - 80, 178, 24), False)
+    win.font_popup.setFont_(NSFont.systemFontOfSize_(11))
+    win.font_popup.setTarget_(win)
+    win.font_popup.setAction_(b"fontChanged:")
+    families = list(NSFontManager.sharedFontManager().availableFontFamilies())
+    families.sort(key=lambda name: str(name).lower())
+    for family in families:
+        win.font_popup.addItemWithTitle_(family)
+    content.addSubview_(win.font_popup)
+    win.font_extra = None
+
     win.preview = NSImageView.alloc().initWithFrame_(
         NSMakeRect((CARD_WIDTH - 320) / 2, 76, 320, 86))
     win.preview.setWantsLayer_(True)
@@ -76,6 +94,20 @@ def fill_claude(win, content, height):
         popup.setAction_(b"claudeRowChanged:")
         content.addSubview_(popup)
         win.claude_popups.append(popup)
+
+
+def fill_autoscreen(win, content, height):
+    win.autoscreen_enabled = NSButton.alloc().initWithFrame_(
+        NSMakeRect(16, height - 30, 360, 20))
+    win.autoscreen_enabled.setButtonType_(NSSwitchButton)
+    win.autoscreen_enabled.setTitle_("Switch screens by what the Mac is doing")
+    win.autoscreen_enabled.setTarget_(win)
+    win.autoscreen_enabled.setAction_(b"autoscreenToggled:")
+    content.addSubview_(win.autoscreen_enabled)
+
+    win.autoscreen_note = text("", 11, secondary=True)
+    content.addSubview_(place(win.autoscreen_note, 16, height - 54,
+                              CARD_WIDTH - 32, 15))
 
 
 def fill_printer(win, content, height):
@@ -112,6 +144,7 @@ def fill_printer(win, content, height):
 
 def refresh_preview(win):
     lcd = win.config.get("lcd", {})
+    set_font(lcd.get("font"))          # the preview is drawn in this process
     canvas = Canvas()
     if lcd.get("enabled", True):
         name = lcd.get("screen", "status")
@@ -127,6 +160,25 @@ def refresh(win):
         SCREEN_LABELS.get(active, active.title()) if enabled else "Off")
     win.showing_label.setStringValue_(
         "showing now" if enabled else "display is blank")
+    font = str(lcd.get("font") or DEFAULT_FONT)
+    if win.font_popup.indexOfItemWithTitle_(font) < 0:
+        # The config may name a face rather than a family ("Menlo-Bold").
+        # Show it as itself instead of silently selecting something else.
+        if (win.font_extra is not None
+                and win.font_popup.indexOfItemWithTitle_(win.font_extra) >= 0):
+            win.font_popup.removeItemWithTitle_(win.font_extra)
+        win.font_popup.insertItemWithTitle_atIndex_(font, 0)
+        win.font_extra = font
+    win.font_popup.selectItemWithTitle_(font)
+    auto = win.config.get("autoscreen") or {}
+    win.autoscreen_enabled.setState_(1 if auto.get("enabled", True) else 0)
+    if auto.get("enabled", True):
+        note = (f"{len(auto.get('rules') or [])} rules · idle after "
+                f"{auto.get('idle_seconds', 60)}s · hold "
+                f"{auto.get('hold_seconds', 3)}s · g510 autoscreen")
+    else:
+        note = "Off - the screen stays where you put it."
+    win.autoscreen_note.setStringValue_(note)
     lcd_keys = win.config.get("lcd_keys") or {}
     for key, popup in win.lcd_key_popups.items():
         value = lcd_keys.get(key) or "next"
@@ -190,6 +242,30 @@ def lcd_key_changed(win, sender):
     else:
         value = ["next", "prev", "off"][index - len(names)]
     win.mutate(lambda s: s.setdefault("lcd_keys", {}).update({key: value}))
+
+
+def font_changed(win, sender):
+    """`lcd.font` - the face every screen draws with.
+
+    The agent reloads on save, so the panel re-renders on its next refresh in
+    whatever was chosen; only the preview here needs the new font by hand.
+    """
+    family = str(sender.titleOfSelectedItem() or "").strip()
+    if family:
+        win.mutate(lambda s: s.setdefault("lcd", {}).update(font=family))
+    win.refresh()
+
+
+def autoscreen_toggled(win, sender):
+    """Only the on/off switch lives here.
+
+    Which rules exist, what they look for and which screen each one picks is
+    a list of conditions, and a form for that would be a worse way to edit
+    it than the config file and `g510 autoscreen` already are.
+    """
+    wanted = bool(sender.state())
+    win.mutate(lambda s: s.setdefault("autoscreen", {}).update(enabled=wanted))
+    win.refresh()
 
 
 def claude_row_changed(win, _sender):

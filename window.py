@@ -10,13 +10,14 @@ This file is the window itself: the chrome, the pane registry, the refresh
 timer, and the selectors. Everything a pane does - building its cards, reading
 its controls back, the work behind its buttons - lives in that pane's module:
 
-    widgets.py         AppKit primitives and the shared geometry
-    pane_keyboard.py   device, backlight, joystick switch
-    pane_display.py    LCD screen, soft keys, Claude rows, printer
-    pane_keys.py       G-key bindings, per-app overrides, the editor sheet
-    pane_agent.py      background agent, permissions, the config file
+    widgets.py          AppKit primitives and the shared geometry
+    pane_keyboard.py    device, backlight, joystick switch
+    pane_display.py     LCD screen, soft keys, Claude rows, printer
+    pane_keys.py        G-key bindings, per-app overrides, the editor sheet
+    pane_agent.py       background agent, permissions, the config file
+    pane_settings.py    everything else the config holds, and the two rule lists
 
-Why one class and four helper modules, rather than four classes
+Why one class and five helper modules, rather than five classes
 ---------------------------------------------------------------
 Every control here sends its action to a target, and AppKit holds that target
 weakly. One controller as the target for all of them keeps the object graph
@@ -31,6 +32,10 @@ build one class from several NSObject bases, and an objc.Category cannot add
 the instance attributes the panes store. So the panes are plain functions
 taking this controller, and the selectors stay here, on one object, in one
 readable list.
+
+The Settings pane carries most of its controls in one dispatcher rather than
+one selector each: every control it builds is identified `kind:path`, and
+`settingsChanged:` turns that into a change. See pane_settings.py.
 
 What a pane may use from the controller passed to it:
 
@@ -56,13 +61,14 @@ import pane_agent
 import pane_display
 import pane_keyboard
 import pane_keys
+import pane_settings
 from widgets import (CARD_WIDTH, MARGIN, MAX_HEIGHT, MIN_HEIGHT,
                      NSViewHeightSizable, NSViewWidthSizable, WIDTH,
                      build_pane, place)
 # gui.py draws the menu's colour swatches with this, and imports it from here.
 from widgets import swatch_image  # noqa: F401  (re-exported for gui.py)
 
-PANES = ("Keyboard", "Display", "Keys", "Agent")
+PANES = ("Keyboard", "Display", "Keys", "Agent", "Settings")
 
 
 class G510Window(NSObject):
@@ -81,6 +87,18 @@ class G510Window(NSObject):
         self.editing_key = None
         self.editing_app = None
         self.panes = {}
+        # The Settings pane's own state: every control it built, keyed by
+        # its `kind:path` identifier; the lists it rebuilds; and which rule
+        # each of the two tables is editing.
+        self.s_ctrls = {}
+        self.s_options = {}
+        self.rows_view = {}
+        self.rows_sig = {}
+        self.add_refs = {}
+        self.rule_table = {}
+        self.rule_body = {}
+        self.rule_selected = {"autoscreen": 0, "triggers": 0}
+        self.rules_sig = {}
         self.build()
         self.start_timer()
         return self
@@ -123,7 +141,8 @@ class G510Window(NSObject):
             (86, "JOYSTICK SWITCH", pane_keyboard.fill_switch),
         ])
         self.panes["Display"] = build_pane(self, [
-            (222, "SCREEN", pane_display.fill_screen),
+            (250, "SCREEN", pane_display.fill_screen),
+            (62, "AUTO SWITCH", pane_display.fill_autoscreen),
             (62, "CLAUDE USAGE", pane_display.fill_claude),
             (104, "3D PRINTER", pane_display.fill_printer),
         ])
@@ -134,6 +153,18 @@ class G510Window(NSObject):
         self.panes["Agent"] = build_pane(self, [
             (92, "BACKGROUND AGENT", pane_agent.fill_agent),
             (76, "CONFIGURATION FILE", pane_agent.fill_configfile),
+            (112, "APP API", pane_settings.fill_api),
+        ])
+        self.panes["Settings"] = build_pane(self, [
+            (230, "AUTO SWITCH", pane_settings.fill_auto),
+            (310, "RULES FOR AUTO SWITCH", pane_settings.fill_auto_rules),
+            (218, "COUNTDOWNS", pane_settings.fill_timers),
+            (310, "TRIGGERS", pane_settings.fill_trigger_rules),
+            (178, "CHAT MESSAGES", pane_settings.fill_chat),
+            (234, "PANEL & INDICATORS", pane_settings.fill_panel),
+            (272, "MORE BACKLIGHT", pane_settings.fill_backlight),
+            (148, "GAUGES", pane_settings.fill_gauges),
+            (132, "3D PRINTER", pane_settings.fill_printer),
         ])
 
         self.show_pane("Keyboard")
@@ -198,6 +229,17 @@ class G510Window(NSObject):
             except Exception:
                 pass
 
+    def refreshSoon_(self, _timer):
+        """The refresh after an action from the Settings pane.
+
+        Deferred by a turn of the run loop because a change there can
+        rebuild the very view that sent the action.
+        """
+        try:
+            self.refresh()
+        except Exception:
+            pass
+
     @objc.python_method
     def refresh(self):
         """Re-read the config once, then let each pane read itself back.
@@ -210,6 +252,7 @@ class G510Window(NSObject):
         pane_display.refresh(self)
         pane_keys.refresh(self)
         pane_agent.refresh(self)
+        pane_settings.refresh(self)
 
     @objc.python_method
     def agent_loaded_cached(self, max_age=5.0):
@@ -259,10 +302,19 @@ class G510Window(NSObject):
     # object, so the selectors live here and the answers come from there.
 
     def numberOfRowsInTableView_(self, table):
+        if pane_settings.owns(table, self):
+            return pane_settings.row_count(self, table)
         return pane_keys.row_count(self, table)
 
     def tableView_objectValueForTableColumn_row_(self, table, column, row):
+        if pane_settings.owns(table, self):
+            return pane_settings.cell_value(self, table, column, row)
         return pane_keys.cell_value(self, table, column, row)
+
+    def tableViewSelectionDidChange_(self, notification):
+        # Both rules tables edit in place, so a click is what selects the
+        # rule shown underneath. The Keys tables ignore this.
+        pane_settings.selection_changed(self, notification.object())
 
     # -- actions -----------------------------------------------------------
     #
@@ -272,6 +324,13 @@ class G510Window(NSObject):
     @objc.IBAction
     def paneChanged_(self, sender):
         self.show_pane(PANES[int(sender.selectedSegment())])
+
+    # Settings pane - one selector for every control in it, told apart by
+    # the `kind:path` identifier each one carries. See pane_settings.py.
+
+    @objc.IBAction
+    def settingsChanged_(self, sender):
+        pane_settings.changed(self, sender)
 
     # Keyboard pane
 
@@ -300,6 +359,14 @@ class G510Window(NSObject):
     @objc.IBAction
     def lcdKeyChanged_(self, sender):
         pane_display.lcd_key_changed(self, sender)
+
+    @objc.IBAction
+    def fontChanged_(self, sender):
+        pane_display.font_changed(self, sender)
+
+    @objc.IBAction
+    def autoscreenToggled_(self, sender):
+        pane_display.autoscreen_toggled(self, sender)
 
     @objc.IBAction
     def claudeRowChanged_(self, sender):

@@ -12,9 +12,12 @@ from setuptools import setup
 # reached through main.py by argument rather than by import, so at least some
 # of the list is load-bearing and the rest is kept for consistency.
 MODULES = [
-    "actions", "cli", "config", "control", "daemon", "device", "gui", "ipc",
-    "lcd", "main", "printer", "recorder", "refresh", "screens", "widgets",
-    "window", "pane_keyboard", "pane_display", "pane_keys", "pane_agent",
+    "actions", "alerts", "autoscreen", "cli", "config", "control", "daemon",
+    "device", "gui", "ipc", "keytap", "lcd", "main", "menu", "notify",
+    "printer", "recorder",
+    "refresh", "screens", "timers", "triggers", "widgets", "window",
+    "pane_keyboard",
+    "pane_display", "pane_keys", "pane_agent", "pane_settings",
 ]
 
 setup(

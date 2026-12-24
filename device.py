@@ -23,8 +23,13 @@ FEATURE_POWER_ON_RGB = 0x06
 FEATURE_MKEY_LEDS = 0x04
 INPUT_MACRO_KEYS = 0x03
 
-# Report 0x01 is the standard boot-keyboard report: it carries the characters
-# the user is actually typing. It must never be logged, broadcast or stored.
+# Report 0x01 carries what the user is actually typing. On this interface it
+# is the vendor-page report rather than the boot-keyboard report macOS types
+# from, but it holds the same thing: byte 1 is the modifier mask (0x02 =
+# shift) and the next two are HID keyboard usages - 0x2c space, 0x28 enter,
+# 0x4f/0x50 arrows - verified by watching a typing session arrive. It must
+# never be logged, broadcast or stored. 0x02 is the consumer report (media
+# keys), filtered alongside it.
 KEYSTROKE_REPORTS = frozenset({0x01, 0x02})
 
 # The standard HID keyboard LED report: one byte, one bit each. macOS drives

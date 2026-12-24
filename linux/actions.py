@@ -560,8 +560,16 @@ def play_macro(steps):
             send_chord(chord)
 
 
-def dispatch(binding, macros=None):
-    """Run one binding dict, e.g. {"type": "keys", "keys": "cmd+c"}."""
+def dispatch(binding, macros=None, hooks=None):
+    """Run one binding dict, e.g. {"type": "keys", "keys": "cmd+c"}.
+
+    `hooks` carries the binding kinds only the agent can do - starting a
+    countdown, running a macOS Shortcut - because those need something
+    alive to keep counting (or to notice the run has ended). Without
+    hooks, such a binding says so instead of pretending it worked. The
+    parameter is here even though this tree's own callers pass nothing:
+    `daemon.py` is shared with macOS, and it passes hooks unconditionally.
+    """
     if not binding:
         return
     if not isinstance(binding, dict):
@@ -588,6 +596,8 @@ def dispatch(binding, macros=None):
         if not steps:
             raise ActionError(f"No recorded macro called {name!r}")
         play_macro(steps)
+    elif kind in (hooks or {}):
+        hooks[kind](binding)
     else:
         raise ActionError(f"Unknown binding type {kind!r}")
 
@@ -623,6 +633,11 @@ def describe(binding):
         return f"open {_as_text(binding.get('name')) or '?'}"
     if kind == "macro":
         return f"macro {_as_text(binding.get('name')) or '?'}"
+    if kind == "shortcut":
+        # macOS' Shortcuts app, which is not on this platform - but the
+        # config file is shared by hand, so the row has to render rather
+        # than show the bare type.
+        return f"shortcut {_clip(_as_text(binding.get('name')), 18) or '?'}"
     return str(kind)
 
 

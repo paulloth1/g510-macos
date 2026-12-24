@@ -21,13 +21,16 @@ import recorder
 import screens
 from widgets import CARD_WIDTH, make_table, place, text
 
-BINDING_TYPES = ["app", "keys", "shell", "text", "macro", "none"]
+BINDING_TYPES = ["app", "keys", "shell", "text", "macro", "timer",
+                 "shortcut", "none"]
 TYPE_HINTS = {
     "app": "Application name, e.g. Safari",
     "keys": "Key chord, e.g. cmd+shift+4",
     "shell": "Shell command, e.g. open -a Terminal",
     "text": "Text to type",
     "macro": "Name of a recorded macro",
+    "timer": "Preset name or length of time, e.g. pomodoro or 10m",
+    "shortcut": "Name of a Shortcut, e.g. My Automation",
     "none": "Nothing - clears the binding",
 }
 
@@ -250,7 +253,7 @@ def prompt_binding(win, key, binding, app=None):
 
     field = NSTextField.alloc().initWithFrame_(NSMakeRect(0, 14, 320, 24))
     current = ""
-    for name in ("name", "keys", "command", "text"):
+    for name in ("name", "keys", "command", "text", "seconds", "preset"):
         if name in binding:
             current = binding[name]
     field.setStringValue_(current)
@@ -294,7 +297,8 @@ def save_binding(win, kind, value, app=None):
                 settings["app_profiles"].pop(app, None)
         else:
             field = {"app": "name", "keys": "keys", "shell": "command",
-                     "text": "text", "macro": "name"}[kind]
+                     "text": "text", "macro": "name", "timer": "seconds",
+                     "shortcut": "name"}[kind]
             target[key] = {"type": kind, field: value}
 
     win.mutate(apply)
